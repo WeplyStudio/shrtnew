@@ -119,10 +119,7 @@ export const SubdomainVisitPage: React.FC<SubdomainVisitPageProps> = ({
             <div className="text-sm text-slate-600">Memeriksa status domain...</div>
           </div>
         ) : lookupError ? (
-          <div
-            data-aos="fade-up"
-            className="p-8 sm:p-10 bg-white text-[#050816] rounded-2xl shadow-2xl shadow-blue-950/50 text-center space-y-5"
-          >
+          <div className="p-8 sm:p-10 bg-white text-[#050816] rounded-2xl shadow-2xl shadow-blue-950/50 text-center space-y-5">
             <div className="w-12 h-12 rounded-xl bg-amber-50 border border-amber-200 flex items-center justify-center mx-auto">
               <AlertCircle className="w-6 h-6 text-amber-600" />
             </div>
@@ -148,10 +145,7 @@ export const SubdomainVisitPage: React.FC<SubdomainVisitPageProps> = ({
             </button>
           </div>
         ) : !subdomainDoc ? (
-          <div
-            data-aos="fade-up"
-            className="rounded-2xl overflow-hidden shadow-2xl shadow-blue-950/60 border border-white/20"
-          >
+          <div className="rounded-2xl overflow-hidden shadow-2xl shadow-blue-950/60 border border-white/20">
             <div className="cobalt-card-bg p-8 sm:p-10 text-center text-white space-y-3">
               <div className="text-xs font-mono text-sky-200">
                 Wildcard Parking · /parking/{cleanPrefix}
@@ -182,10 +176,7 @@ export const SubdomainVisitPage: React.FC<SubdomainVisitPageProps> = ({
             </div>
           </div>
         ) : isEmptyTarget ? (
-          <div
-            data-aos="fade-up"
-            className="rounded-2xl overflow-hidden shadow-2xl shadow-blue-950/60 border border-white/20"
-          >
+          <div className="rounded-2xl overflow-hidden shadow-2xl shadow-blue-950/60 border border-white/20">
             <div className="cobalt-card-bg p-8 sm:p-10 text-center text-white space-y-3">
               <CheckCircle2 className="w-8 h-8 text-sky-200 mx-auto" />
               <div className="text-xs font-mono text-sky-200">
@@ -214,10 +205,7 @@ export const SubdomainVisitPage: React.FC<SubdomainVisitPageProps> = ({
             </div>
           </div>
         ) : (
-          <div
-            data-aos="fade-up"
-            className="rounded-2xl overflow-hidden shadow-2xl shadow-blue-950/60 border border-white/20"
-          >
+          <div className="rounded-2xl overflow-hidden shadow-2xl shadow-blue-950/60 border border-white/20">
             <div className="bg-[#DCE3FF] text-[#050816] p-8 text-center space-y-2.5">
               <Globe className="w-7 h-7 text-[#2563EB] mx-auto" />
               <div className="text-xs font-mono text-[#1D4ED8] font-semibold">{fullDomain}</div>
