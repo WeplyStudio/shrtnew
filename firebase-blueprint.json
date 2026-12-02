@@ -419,6 +419,120 @@
         "updatedBy",
         "updatedAt"
       ]
+    },
+    "PublicUser": {
+      "title": "PublicUser",
+      "description": "Publicly readable non-PII user presence record for real-time active user counter on the landing page.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the active user.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "status": {
+          "type": "string",
+          "description": "Whether the user account is active or suspended.",
+          "enum": ["active", "suspended"]
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest activity."
+        }
+      },
+      "required": ["ownerId", "status", "updatedAt"]
+    },
+    "PaymentTransaction": {
+      "title": "PaymentTransaction",
+      "description": "WijayaPay QRIS payment transaction record for upgrading to Pro Unlimited.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user purchasing Pro Unlimited.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "description": "User email.",
+          "maxLength": 254
+        },
+        "refId": {
+          "type": "string",
+          "description": "Unique merchant transaction reference ID (ref_id).",
+          "minLength": 3,
+          "maxLength": 100,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "trxReference": {
+          "type": "string",
+          "description": "WijayaPay transaction reference code (trx_reference).",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "paymentMethod": {
+          "type": "string",
+          "description": "Payment channel strictly limited to QRIS.",
+          "enum": ["QRIS"]
+        },
+        "nominal": {
+          "type": "number",
+          "description": "Base subscription price in IDR."
+        },
+        "totalBayar": {
+          "type": "number",
+          "description": "Total amount payable in IDR including gateway fee."
+        },
+        "totalFee": {
+          "type": "number",
+          "description": "Gateway transaction fee in IDR."
+        },
+        "qrString": {
+          "type": "string",
+          "description": "Raw EMVCo QRIS string (qr_string) rendered into a scannable QR code.",
+          "minLength": 5,
+          "maxLength": 2048
+        },
+        "expired": {
+          "type": "string",
+          "description": "Expiration timestamp string returned by WijayaPay.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "statusPembayaran": {
+          "type": "string",
+          "description": "Current payment status from WijayaPay get-status endpoint.",
+          "enum": ["pending", "paid", "expired", "failed"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of transaction creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest status check."
+        }
+      },
+      "required": [
+        "ownerId",
+        "email",
+        "refId",
+        "trxReference",
+        "paymentMethod",
+        "nominal",
+        "totalBayar",
+        "totalFee",
+        "qrString",
+        "expired",
+        "statusPembayaran",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -445,6 +559,14 @@
     "/admin_settings/{settingId}": {
       "schema": { "$ref": "#/entities/AdminDnsConfig" },
       "description": "Administrator-only DNS Engine credentials stored in Firestore."
+    },
+    "/payment_transactions/{refId}": {
+      "schema": { "$ref": "#/entities/PaymentTransaction" },
+      "description": "WijayaPay QRIS transactions for Pro Unlimited upgrades."
+    },
+    "/public_users/{userId}": {
+      "schema": { "$ref": "#/entities/PublicUser" },
+      "description": "Public non-PII user status record for real-time active user statistics."
     }
   }
 }

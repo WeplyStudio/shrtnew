@@ -953,6 +953,286 @@ app.post('/api/dns/admin/credentials', async (req, res) => {
   });
 });
 
+// 0.75 Admin-Only Endpoint to Toggle DNS Proxy Mode (proxied: true on Suspend, proxied: false on Activate)
+// Applies to the primary subdomain record AND all child A/AAAA/CNAME records under that subdomain.
+app.post('/api/dns/admin/subdomain-proxy', async (req, res) => {
+  const authCheck = await verifyGoogleAuthHeaderAsync(req.headers.authorization);
+  if (!authCheck.valid || !authCheck.email || !ADMIN_EMAILS.includes(authCheck.email)) {
+    res.status(403).json({
+      error: 'Akses ditolak: Hanya Administrator resmi yang dapat mengubah mode proxy suspend DNS.',
+    });
+    return;
+  }
+
+  const {
+    subdomainPrefix,
+    fullDomain,
+    proxied,
+    primaryRecord,
+    childRecords = [],
+  } = (req.body || {}) as {
+    subdomainPrefix?: string;
+    fullDomain?: string;
+    proxied?: boolean;
+    primaryRecord?: {
+      cfRecordId?: string;
+      recordType?: string;
+      targetValue?: string;
+      ttl?: number;
+    };
+    childRecords?: Array<{
+      id: string;
+      cfRecordId?: string;
+      host: string;
+      type: string;
+      content: string;
+      ttl?: number;
+    }>;
+  };
+
+  const zone = await resolveAuthoritativeZone();
+  const cleanPrefix = (subdomainPrefix || '').trim().toLowerCase();
+  const resolvedFullDomain = (
+    fullDomain || (cleanPrefix ? `${cleanPrefix}.${zone.rootDomain}` : '')
+  )
+    .trim()
+    .toLowerCase();
+
+  if (!resolvedFullDomain) {
+    res.status(400).json({ error: 'Nama subdomain wajib diisi.' });
+    return;
+  }
+
+  const targetProxied = Boolean(proxied);
+  const PROXYABLE_TYPES = new Set(['A', 'AAAA', 'CNAME']);
+
+  if (!zone.isLive) {
+    res.json({
+      success: true,
+      liveSynced: false,
+      proxied: targetProxied,
+      updatedCount: 0,
+      message: `Status database diubah ke proxied: ${targetProxied} (Kredensial DNS Engine utama belum terhubung).`,
+    });
+    return;
+  }
+
+  const updatedUpstreamIds = new Set<string>();
+  let primaryCfRecordId = primaryRecord?.cfRecordId || '';
+  const childRecordIdMap: Record<string, string> = {};
+
+  async function syncSingleProxyableRecord(params: {
+    existingRecordId?: string;
+    fqdn: string;
+    type: string;
+    content: string;
+    ttl?: number;
+    comment: string;
+  }): Promise<string> {
+    const upperType = (params.type || '').toUpperCase();
+    const cleanContent = (params.content || '').trim();
+    if (!PROXYABLE_TYPES.has(upperType) || !cleanContent || cleanContent === 'parking') {
+      return params.existingRecordId || '';
+    }
+
+    const effectiveTtl = targetProxied ? 1 : Number(params.ttl) > 1 ? Number(params.ttl) : 3600;
+    const payload = {
+      name: params.fqdn,
+      type: upperType,
+      content: cleanContent,
+      ttl: effectiveTtl,
+      proxied: targetProxied,
+      comment: params.comment.slice(0, 100),
+    };
+
+    const hasRealId =
+      params.existingRecordId &&
+      !params.existingRecordId.startsWith('cf_edge_') &&
+      !params.existingRecordId.startsWith('shrt_rec_') &&
+      !params.existingRecordId.startsWith('wildcard_');
+
+    if (hasRealId) {
+      const putRes = await callUpstreamDnsApi(
+        `/zones/${encodeURIComponent(zone.zoneId)}/dns_records/${encodeURIComponent(params.existingRecordId!)}`,
+        {
+          method: 'PUT',
+          body: payload,
+        }
+      );
+      const putResult = putRes.data.result as { id?: string } | undefined;
+      if (putRes.ok && putResult?.id) {
+        updatedUpstreamIds.add(putResult.id);
+        return putResult.id;
+      }
+    }
+
+    // Lookup by exact name & type in upstream DNS zone
+    const lookupRes = await callUpstreamDnsApi(
+      `/zones/${encodeURIComponent(zone.zoneId)}/dns_records?name=${encodeURIComponent(params.fqdn)}&type=${encodeURIComponent(upperType)}`,
+      { method: 'GET' }
+    );
+    const existingList = Array.isArray(lookupRes.data.result)
+      ? (lookupRes.data.result as Array<{ id?: string; content?: string }>)
+      : [];
+
+    if (lookupRes.ok && existingList.length > 0) {
+      let lastId = params.existingRecordId || '';
+      for (const rec of existingList) {
+        if (!rec.id) continue;
+        const upd = await callUpstreamDnsApi(
+          `/zones/${encodeURIComponent(zone.zoneId)}/dns_records/${encodeURIComponent(rec.id)}`,
+          {
+            method: 'PUT',
+            body: {
+              ...payload,
+              content: cleanContent || rec.content || cleanContent,
+            },
+          }
+        );
+        if (upd.ok) {
+          updatedUpstreamIds.add(rec.id);
+          lastId = rec.id;
+        }
+      }
+      if (lastId) return lastId;
+    }
+
+    // Create record in upstream DNS if it did not exist yet
+    const postRes = await callUpstreamDnsApi(
+      `/zones/${encodeURIComponent(zone.zoneId)}/dns_records`,
+      {
+        method: 'POST',
+        body: payload,
+      }
+    );
+    const postResult = postRes.data.result as { id?: string } | undefined;
+    if (postRes.ok && postResult?.id) {
+      updatedUpstreamIds.add(postResult.id);
+      return postResult.id;
+    }
+
+    return params.existingRecordId || '';
+  }
+
+  // 1. Sync Primary Subdomain Record (if A, AAAA, or CNAME and not parking)
+  if (
+    primaryRecord &&
+    primaryRecord.recordType &&
+    PROXYABLE_TYPES.has(primaryRecord.recordType.toUpperCase()) &&
+    primaryRecord.targetValue &&
+    primaryRecord.targetValue !== 'parking'
+  ) {
+    primaryCfRecordId = await syncSingleProxyableRecord({
+      existingRecordId: primaryRecord.cfRecordId,
+      fqdn: resolvedFullDomain,
+      type: primaryRecord.recordType,
+      content: primaryRecord.targetValue,
+      ttl: primaryRecord.ttl,
+      comment: targetProxied
+        ? `shrtdomain SUSPENDED intercept (${resolvedFullDomain})`
+        : `shrtdomain record (${resolvedFullDomain})`,
+    });
+  }
+
+  // 2. Sync All Child Sub-Records (A, AAAA, CNAME) from Firestore
+  for (const child of childRecords) {
+    const childType = (child.type || '').toUpperCase();
+    if (!PROXYABLE_TYPES.has(childType)) continue;
+    const rawChildHost = (child.host || '').trim().toLowerCase();
+    if (!rawChildHost) continue;
+    const childFqdn =
+      rawChildHost === '@'
+        ? resolvedFullDomain
+        : rawChildHost.endsWith(zone.rootDomain)
+        ? rawChildHost
+        : `${rawChildHost}.${resolvedFullDomain}`;
+
+    const newChildCfId = await syncSingleProxyableRecord({
+      existingRecordId: child.cfRecordId,
+      fqdn: childFqdn,
+      type: childType,
+      content: child.content,
+      ttl: child.ttl,
+      comment: targetProxied
+        ? `shrtdomain SUSPENDED child record (${childFqdn})`
+        : `Domain verification record (${childFqdn})`,
+    });
+    if (newChildCfId) {
+      childRecordIdMap[child.id] = newChildCfId;
+    }
+  }
+
+  // 3. Sweep upstream DNS zone for any additional A/AAAA/CNAME records matching fullDomain or *.fullDomain
+  try {
+    const zoneListRes = await callUpstreamDnsApi(
+      `/zones/${encodeURIComponent(zone.zoneId)}/dns_records?per_page=100`,
+      { method: 'GET' }
+    );
+    const zoneRecords = Array.isArray(zoneListRes.data.result)
+      ? (zoneListRes.data.result as Array<{
+          id?: string;
+          name?: string;
+          type?: string;
+          content?: string;
+          ttl?: number;
+          proxied?: boolean;
+          comment?: string;
+        }>)
+      : [];
+
+    for (const rec of zoneRecords) {
+      if (!rec.id || updatedUpstreamIds.has(rec.id)) continue;
+      const recName = (rec.name || '').toLowerCase();
+      const recType = (rec.type || '').toUpperCase();
+      if (!PROXYABLE_TYPES.has(recType) || !rec.content) continue;
+      const belongsToSubdomain =
+        recName === resolvedFullDomain || recName.endsWith(`.${resolvedFullDomain}`);
+      if (!belongsToSubdomain) continue;
+
+      if (rec.proxied !== targetProxied) {
+        const sweepRes = await callUpstreamDnsApi(
+          `/zones/${encodeURIComponent(zone.zoneId)}/dns_records/${encodeURIComponent(rec.id)}`,
+          {
+            method: 'PUT',
+            body: {
+              name: rec.name,
+              type: recType,
+              content: rec.content,
+              ttl: targetProxied ? 1 : 3600,
+              proxied: targetProxied,
+              comment: (
+                targetProxied
+                  ? `shrtdomain SUSPENDED intercept (${rec.name})`
+                  : `shrtdomain record (${rec.name})`
+              ).slice(0, 100),
+            },
+          }
+        );
+        if (sweepRes.ok) {
+          updatedUpstreamIds.add(rec.id);
+          if (recName === resolvedFullDomain && !primaryCfRecordId) {
+            primaryCfRecordId = rec.id;
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore sweep error if primary & child updates already completed
+  }
+
+  res.json({
+    success: true,
+    liveSynced: true,
+    proxied: targetProxied,
+    primaryCfRecordId,
+    childRecordIdMap,
+    updatedCount: updatedUpstreamIds.size,
+    message: targetProxied
+      ? `Subdomain ${resolvedFullDomain} disuspend: ${updatedUpstreamIds.size} record DNS diubah menjadi proxied: true agar menampilkan halaman suspend.`
+      : `Subdomain ${resolvedFullDomain} diaktifkan: ${updatedUpstreamIds.size} record DNS dikembalikan menjadi proxied: false (DNS Only) agar langsung mengarah ke web user.`,
+  });
+});
+
 // 1. Check shrtdomain DNS Engine status
 const handleGetStatus: express.RequestHandler = async (_req, res) => {
   const zone = await resolveAuthoritativeZone();
@@ -1693,6 +1973,517 @@ app.post('/api/security/scan', async (req, res) => {
     dnsResolved,
     resolvedAddresses,
   });
+});
+
+// 6. WijayaPay QRIS Payment Gateway Integration for Pro Unlimited Upgrade
+const RUNTIME_PAYMENT_CREDS_PATH = path.join(
+  os.tmpdir(),
+  'shrtdomain-wijayapay-credentials.json'
+);
+
+interface PersistedPaymentCreds {
+  codeMerchant?: string;
+  apiKey?: string;
+  nominal?: number;
+}
+
+function readPersistedPaymentCreds(): PersistedPaymentCreds {
+  try {
+    if (fs.existsSync(RUNTIME_PAYMENT_CREDS_PATH)) {
+      const raw = fs.readFileSync(RUNTIME_PAYMENT_CREDS_PATH, 'utf8');
+      return JSON.parse(raw) as PersistedPaymentCreds;
+    }
+  } catch {
+    // Ignore unreadable runtime cache
+  }
+  return {};
+}
+
+const persistedPaymentCreds = readPersistedPaymentCreds();
+
+let runtimeWijayaCodeMerchant =
+  process.env.WIJAYAPAY_CODE_MERCHANT?.trim() ||
+  persistedPaymentCreds.codeMerchant?.trim() ||
+  '';
+let runtimeWijayaApiKey =
+  process.env.WIJAYAPAY_API_KEY?.trim() || persistedPaymentCreds.apiKey?.trim() || '';
+let runtimeProNominal =
+  typeof persistedPaymentCreds.nominal === 'number' && persistedPaymentCreds.nominal >= 1000
+    ? persistedPaymentCreds.nominal
+    : 10000;
+
+function savePersistedPaymentCreds(creds: PersistedPaymentCreds) {
+  try {
+    fs.writeFileSync(RUNTIME_PAYMENT_CREDS_PATH, JSON.stringify(creds, null, 2), {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+  } catch {
+    // Ignore write failure in read-only environment
+  }
+}
+
+async function ensurePaymentCredentialsLoaded(): Promise<{
+  codeMerchant: string;
+  apiKey: string;
+  nominal: number;
+  isConfigured: boolean;
+}> {
+  if (!runtimeWijayaCodeMerchant || !runtimeWijayaApiKey) {
+    const cached = readPersistedPaymentCreds();
+    if (!runtimeWijayaCodeMerchant && cached.codeMerchant?.trim()) {
+      runtimeWijayaCodeMerchant = cached.codeMerchant.trim();
+    }
+    if (!runtimeWijayaApiKey && cached.apiKey?.trim()) {
+      runtimeWijayaApiKey = cached.apiKey.trim();
+    }
+    if (typeof cached.nominal === 'number' && cached.nominal >= 1000) {
+      runtimeProNominal = cached.nominal;
+    }
+  }
+
+  return {
+    codeMerchant: runtimeWijayaCodeMerchant,
+    apiKey: runtimeWijayaApiKey,
+    nominal: runtimeProNominal,
+    isConfigured: Boolean(runtimeWijayaCodeMerchant && runtimeWijayaApiKey),
+  };
+}
+
+// MD5 signature: md5(code_merchant + api_key + ref_id) without spaces
+function generateWijayaPaySignature(codeMerchant: string, apiKey: string, refId: string): string {
+  const combined = `${codeMerchant.trim()}${apiKey.trim()}${refId.trim()}`;
+  return crypto.createHash('md5').update(combined, 'utf8').digest('hex');
+}
+
+interface ActiveQrisOrder {
+  uid: string;
+  email: string;
+  ref_id: string;
+  trx_reference: string;
+  payment_name: string;
+  payment_method: 'QRIS';
+  nominal: number;
+  total_bayar: number;
+  total_fee: number;
+  total_diterima: number;
+  expired: string;
+  callback_url: string;
+  qr_image: string;
+  qr_string: string;
+  status_pembayaran: 'pending' | 'paid' | 'expired' | 'failed';
+  createdAtMs: number;
+}
+
+const activeQrisOrders = new Map<string, ActiveQrisOrder>();
+
+app.get('/api/payment/config', async (req, res) => {
+  const authCheck = await verifyGoogleAuthHeaderAsync(req.headers.authorization);
+  const cfg = await ensurePaymentCredentialsLoaded();
+  const isAdmin = Boolean(authCheck.valid && authCheck.email && ADMIN_EMAILS.includes(authCheck.email));
+  res.json({
+    configured: cfg.isConfigured,
+    nominal: cfg.nominal,
+    paymentMethod: 'QRIS',
+    storageMode: 'server_only',
+    codeMerchantMasked: cfg.codeMerchant
+      ? isAdmin
+        ? cfg.codeMerchant
+        : `${cfg.codeMerchant.slice(0, 4)}***`
+      : '',
+  });
+});
+
+app.post('/api/payment/admin/credentials', async (req, res) => {
+  const authCheck = await verifyGoogleAuthHeaderAsync(req.headers.authorization);
+  if (!authCheck.valid || !authCheck.email || !ADMIN_EMAILS.includes(authCheck.email)) {
+    res.status(403).json({
+      error: 'Akses ditolak: Hanya Administrator yang dapat mengatur kredensial WijayaPay.',
+    });
+    return;
+  }
+
+  const { codeMerchant, apiKey, nominal } = req.body as {
+    codeMerchant?: string;
+    apiKey?: string;
+    nominal?: number;
+  };
+
+  const cleanMerchant = (codeMerchant || '').trim();
+  const cleanKey = (apiKey || '').trim();
+  const cleanNominal =
+    typeof nominal === 'number' && Number.isFinite(nominal) && nominal >= 1000
+      ? Math.round(nominal)
+      : 10000;
+
+  if (cleanMerchant.length < 2 || cleanKey.length < 4) {
+    res.status(400).json({
+      error: 'code_merchant dan api_key WijayaPay wajib diisi dengan benar.',
+    });
+    return;
+  }
+
+  runtimeWijayaCodeMerchant = cleanMerchant;
+  runtimeWijayaApiKey = cleanKey;
+  runtimeProNominal = cleanNominal;
+
+  savePersistedPaymentCreds({
+    codeMerchant: cleanMerchant,
+    apiKey: cleanKey,
+    nominal: cleanNominal,
+  });
+
+  res.json({
+    success: true,
+    configured: true,
+    storageMode: 'server_only',
+    codeMerchant: cleanMerchant,
+    nominal: cleanNominal,
+    message:
+      'Kredensial WijayaPay QRIS (Rp 10.000/bulan) berhasil diaktifkan pada konfigurasi server (tanpa disimpan ke Firestore).',
+  });
+});
+
+// Create QRIS Transaction via WijayaPay: POST https://gateway.wijayapay.com/api/transaction/create
+app.post('/api/payment/qris/create', async (req, res) => {
+  const authCheck = await verifyGoogleAuthHeaderAsync(req.headers.authorization);
+  if (!authCheck.valid || !authCheck.uid || !authCheck.email) {
+    res.status(401).json({
+      success: false,
+      error: authCheck.error || 'Wajib login Google sebelum membuat transaksi pembayaran QRIS.',
+    });
+    return;
+  }
+
+  const cfg = await ensurePaymentCredentialsLoaded();
+  if (!cfg.isConfigured) {
+    res.status(400).json({
+      success: false,
+      code: 'PAYMENT_GATEWAY_NOT_CONFIGURED',
+      error:
+        'Payment Gateway WijayaPay (code_merchant & api_key) belum dikonfigurasi pada server.',
+    });
+    return;
+  }
+
+  const requestedRefId =
+    typeof (req.body as { ref_id?: string })?.ref_id === 'string'
+      ? (req.body as { ref_id: string }).ref_id.trim().replace(/[^a-zA-Z0-9_-]/g, '')
+      : '';
+
+  // Unique ref_id required by WijayaPay
+  const refId =
+    requestedRefId.length >= 6
+      ? requestedRefId.slice(0, 64)
+      : `SHRTPRO${Date.now()}${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+
+  const nominal = cfg.nominal || 10000;
+  // Combine code_merchant + api_key + ref_id without space, then hash with md5()
+  const signature = generateWijayaPaySignature(cfg.codeMerchant, cfg.apiKey, refId);
+  const callbackUrl = `${process.env.APP_URL || 'https://shrt.ai.id'}/api/payment/qris/callback`;
+
+  try {
+    const wpRes = await fetch('https://gateway.wijayapay.com/api/transaction/create', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'X-Signature': signature,
+      },
+      body: JSON.stringify({
+        code_merchant: cfg.codeMerchant,
+        api_key: cfg.apiKey,
+        ref_id: refId,
+        code_payment: 'QRIS',
+        nominal,
+        signature,
+        callback_url: callbackUrl,
+      }),
+      signal: AbortSignal.timeout(12000),
+    });
+
+    const rawText = await wpRes.text();
+    let wpData: Record<string, unknown> | null = null;
+    try {
+      wpData = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : null;
+    } catch {
+      wpData = null;
+    }
+
+    // Retry with application/x-www-form-urlencoded if gateway expects form data
+    if ((!wpRes.ok || !wpData || !wpData.data) && wpRes.status !== 200) {
+      const formBody = new URLSearchParams({
+        code_merchant: cfg.codeMerchant,
+        api_key: cfg.apiKey,
+        ref_id: refId,
+        code_payment: 'QRIS',
+        nominal: String(nominal),
+        signature,
+        callback_url: callbackUrl,
+      });
+      const retryRes = await fetch('https://gateway.wijayapay.com/api/transaction/create', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+          'X-Signature': signature,
+        },
+        body: formBody.toString(),
+        signal: AbortSignal.timeout(12000),
+      });
+      const retryText = await retryRes.text();
+      try {
+        wpData = retryText ? (JSON.parse(retryText) as Record<string, unknown>) : wpData;
+      } catch {
+        // Keep original
+      }
+    }
+
+    const txObj =
+      wpData && typeof wpData.data === 'object' && wpData.data !== null
+        ? (wpData.data as Record<string, unknown>)
+        : null;
+
+    if (!txObj || typeof txObj.qr_string !== 'string' || !txObj.qr_string.trim()) {
+      const gatewayMsg =
+        (wpData && typeof wpData.message === 'string' && wpData.message) ||
+        (wpData && typeof wpData.error === 'string' && wpData.error) ||
+        'Gagal membuat transaksi QRIS di WijayaPay. Periksa code_merchant, api_key, dan IP Whitelist server.';
+      res.status(400).json({
+        success: false,
+        error: gatewayMsg,
+        details: wpData,
+      });
+      return;
+    }
+
+    const rawStatus = String(
+      wpData?.status_pembayaran || txObj.status_pembayaran || txObj.status || 'pending'
+    ).toLowerCase();
+
+    const normalizedStatus: ActiveQrisOrder['status_pembayaran'] =
+      rawStatus === 'paid' || rawStatus === 'success' || rawStatus === 'berhasil' || rawStatus === 'lunas'
+        ? 'paid'
+        : rawStatus === 'expired' || rawStatus === 'kadaluarsa'
+        ? 'expired'
+        : rawStatus === 'failed' || rawStatus === 'gagal'
+        ? 'failed'
+        : 'pending';
+
+    const orderRecord: ActiveQrisOrder = {
+      uid: authCheck.uid,
+      email: authCheck.email,
+      ref_id: String(txObj.ref_id || refId),
+      trx_reference: String(txObj.trx_reference || `WPTRX-${refId.slice(-6)}`),
+      payment_name: String(txObj.payment_name || 'QRIS'),
+      payment_method: 'QRIS',
+      nominal,
+      total_bayar: Number(txObj.total_bayar) || nominal,
+      total_fee: Number(txObj.total_fee) || 0,
+      total_diterima: Number(txObj.total_diterima) || nominal,
+      expired: String(
+        txObj.expired || new Date(Date.now() + 15 * 60 * 1000).toISOString().replace('T', ' ').slice(0, 19)
+      ),
+      callback_url: String(txObj.callback_url || callbackUrl),
+      qr_image: String(txObj.qr_image || ''),
+      qr_string: txObj.qr_string.trim(),
+      status_pembayaran: normalizedStatus,
+      createdAtMs: Date.now(),
+    };
+
+    activeQrisOrders.set(orderRecord.ref_id, orderRecord);
+
+    res.json({
+      success: true,
+      signature,
+      data: {
+        payment_name: orderRecord.payment_name,
+        payment_method: 'QRIS',
+        nominal: orderRecord.nominal,
+        total_bayar: orderRecord.total_bayar,
+        total_fee: orderRecord.total_fee,
+        total_diterima: orderRecord.total_diterima,
+        ref_id: orderRecord.ref_id,
+        trx_reference: orderRecord.trx_reference,
+        expired: orderRecord.expired,
+        callback_url: orderRecord.callback_url,
+        qr_image: orderRecord.qr_image,
+        qr_string: orderRecord.qr_string,
+      },
+      status_pembayaran: orderRecord.status_pembayaran,
+    });
+  } catch (err) {
+    res.status(502).json({
+      success: false,
+      error:
+        err instanceof Error
+          ? `Gagal menghubungi gateway WijayaPay: ${err.message}`
+          : 'Gagal menghubungi gateway WijayaPay.',
+    });
+  }
+});
+
+// Check QRIS Payment Status via WijayaPay:
+// GET https://gateway.wijayapay.com/api/get-status?code_merchant={code_merchant}&api_key={api_key}&ref_id={ref_id}
+app.get('/api/payment/qris/status', async (req, res) => {
+  const authCheck = await verifyGoogleAuthHeaderAsync(req.headers.authorization);
+  if (!authCheck.valid || !authCheck.uid) {
+    res.status(401).json({
+      success: false,
+      error: authCheck.error || 'Wajib login Google untuk mengecek status pembayaran.',
+    });
+    return;
+  }
+
+  const refId = typeof req.query.ref_id === 'string' ? req.query.ref_id.trim() : '';
+  if (!refId || !/^[a-zA-Z0-9_-]{3,100}$/.test(refId)) {
+    res.status(400).json({
+      success: false,
+      error: 'Parameter ref_id tidak valid.',
+    });
+    return;
+  }
+
+  const cachedOrder = activeQrisOrders.get(refId);
+  const isAdmin = Boolean(authCheck.email && ADMIN_EMAILS.includes(authCheck.email));
+  if (cachedOrder && cachedOrder.uid !== authCheck.uid && !isAdmin) {
+    res.status(403).json({
+      success: false,
+      error: 'Akses ditolak: Transaksi ini milik akun pengguna lain.',
+    });
+    return;
+  }
+
+  const cfg = await ensurePaymentCredentialsLoaded();
+  if (!cfg.isConfigured) {
+    res.status(400).json({
+      success: false,
+      error: 'Kredensial WijayaPay belum dikonfigurasi.',
+    });
+    return;
+  }
+
+  const signature = generateWijayaPaySignature(cfg.codeMerchant, cfg.apiKey, refId);
+  const statusUrl = `https://gateway.wijayapay.com/api/get-status?code_merchant=${encodeURIComponent(
+    cfg.codeMerchant
+  )}&api_key=${encodeURIComponent(cfg.apiKey)}&ref_id=${encodeURIComponent(refId)}`;
+
+  try {
+    const wpRes = await fetch(statusUrl, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        'X-Signature': signature,
+      },
+      signal: AbortSignal.timeout(10000),
+    });
+
+    const rawText = await wpRes.text();
+    let wpData: Record<string, unknown> | null = null;
+    try {
+      wpData = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : null;
+    } catch {
+      wpData = null;
+    }
+
+    const txObj =
+      wpData && typeof wpData.data === 'object' && wpData.data !== null
+        ? (wpData.data as Record<string, unknown>)
+        : null;
+
+    const rawStatus = String(
+      wpData?.status_pembayaran ||
+        txObj?.status_pembayaran ||
+        txObj?.status ||
+        wpData?.status ||
+        cachedOrder?.status_pembayaran ||
+        'pending'
+    ).toLowerCase();
+
+    const normalizedStatus: ActiveQrisOrder['status_pembayaran'] =
+      rawStatus === 'paid' ||
+      rawStatus === 'success' ||
+      rawStatus === 'berhasil' ||
+      rawStatus === 'lunas' ||
+      rawStatus === 'settlement'
+        ? 'paid'
+        : rawStatus === 'expired' || rawStatus === 'kadaluarsa'
+        ? 'expired'
+        : rawStatus === 'failed' || rawStatus === 'gagal' || rawStatus === 'cancel'
+        ? 'failed'
+        : 'pending';
+
+    if (cachedOrder) {
+      cachedOrder.status_pembayaran = normalizedStatus;
+      if (txObj && typeof txObj.qr_string === 'string' && txObj.qr_string.trim()) {
+        cachedOrder.qr_string = txObj.qr_string.trim();
+      }
+      activeQrisOrders.set(refId, cachedOrder);
+    }
+
+    res.json({
+      success: true,
+      data: {
+        payment_name: String(txObj?.payment_name || cachedOrder?.payment_name || 'QRIS'),
+        payment_method: 'QRIS',
+        total_bayar: Number(txObj?.total_bayar || cachedOrder?.total_bayar || cfg.nominal),
+        total_fee: Number(txObj?.total_fee || cachedOrder?.total_fee || 0),
+        total_diterima: Number(txObj?.total_diterima || cachedOrder?.total_diterima || cfg.nominal),
+        ref_id: String(txObj?.ref_id || refId),
+        trx_reference: String(txObj?.trx_reference || cachedOrder?.trx_reference || ''),
+        expired: String(txObj?.expired || cachedOrder?.expired || ''),
+        callback_url: String(txObj?.callback_url || cachedOrder?.callback_url || ''),
+        qr_image: String(txObj?.qr_image || cachedOrder?.qr_image || ''),
+        qr_string: String(txObj?.qr_string || cachedOrder?.qr_string || ''),
+      },
+      status_pembayaran: normalizedStatus,
+      raw_status: rawStatus,
+    });
+  } catch (err) {
+    res.status(502).json({
+      success: false,
+      error:
+        err instanceof Error
+          ? `Gagal mengecek status pembayaran ke WijayaPay: ${err.message}`
+          : 'Gagal mengecek status pembayaran ke WijayaPay.',
+    });
+  }
+});
+
+// Webhook Callback Receiver from WijayaPay
+app.post('/api/payment/qris/callback', (req, res) => {
+  const body = req.body as Record<string, unknown> | undefined;
+  const refId = String(
+    body?.ref_id || (body?.data as Record<string, unknown> | undefined)?.ref_id || ''
+  ).trim();
+  const rawStatus = String(
+    body?.status_pembayaran ||
+      body?.status ||
+      (body?.data as Record<string, unknown> | undefined)?.status_pembayaran ||
+      ''
+  ).toLowerCase();
+
+  if (refId && activeQrisOrders.has(refId)) {
+    const order = activeQrisOrders.get(refId)!;
+    if (
+      rawStatus === 'paid' ||
+      rawStatus === 'success' ||
+      rawStatus === 'berhasil' ||
+      rawStatus === 'lunas' ||
+      rawStatus === 'settlement'
+    ) {
+      order.status_pembayaran = 'paid';
+      activeQrisOrders.set(refId, order);
+    } else if (rawStatus === 'expired' || rawStatus === 'kadaluarsa') {
+      order.status_pembayaran = 'expired';
+      activeQrisOrders.set(refId, order);
+    } else if (rawStatus === 'failed' || rawStatus === 'gagal') {
+      order.status_pembayaran = 'failed';
+      activeQrisOrders.set(refId, order);
+    }
+  }
+
+  res.json({ success: true });
 });
 
 async function startServer() {

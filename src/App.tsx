@@ -51,6 +51,7 @@ import {
   PrimaryRecordType,
   SecurityVerdict,
   UserPlanDoc,
+  PaymentTransactionDoc,
 } from './types';
 import { validateSubdomainName } from './domainPolicy';
 import { LandingPage } from './components/LandingPage';
@@ -58,6 +59,7 @@ import { CheckSubdomainPage } from './components/CheckSubdomainPage';
 import { SubdomainVisitPage } from './components/SubdomainVisitPage';
 import { DnsRecordsModal } from './components/DnsRecordsModal';
 import { UpgradePlanModal } from './components/UpgradePlanModal';
+import { PaymentInvoiceModal } from './components/PaymentInvoiceModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import {
   PublicTopbar,
@@ -146,9 +148,27 @@ function MainApp() {
   const [syncingSubId, setSyncingSubId] = useState<string | null>(null);
   const [deletingSubId, setDeletingSubId] = useState<string | null>(null);
 
+  // Admin WijayaPay QRIS Payment Gateway Credentials state
+  const [wijayaCodeMerchantInput, setWijayaCodeMerchantInput] = useState('');
+  const [wijayaApiKeyInput, setWijayaApiKeyInput] = useState('');
+  const [wijayaNominalInput, setWijayaNominalInput] = useState<number>(10000);
+  const [wijayaConfigured, setWijayaConfigured] = useState(false);
+  const [savingWijayaCreds, setSavingWijayaCreds] = useState(false);
+  const [wijayaCredsFeedback, setWijayaCredsFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
   const [userPlanDoc, setUserPlanDoc] = useState<UserPlanDoc | null>(null);
   const [allUserPlans, setAllUserPlans] = useState<UserPlanDoc[]>([]);
   const [showUpgradeModal, setShowUpgradeModal] = useState(false);
+
+  // User Payment History & Invoice Viewer state + Admin Revenue state
+  const [userPayments, setUserPayments] = useState<PaymentTransactionDoc[]>([]);
+  const [loadingUserPayments, setLoadingUserPayments] = useState(false);
+  const [selectedInvoiceTx, setSelectedInvoiceTx] = useState<PaymentTransactionDoc | null>(null);
+  const [checkingTxRefId, setCheckingTxRefId] = useState<string | null>(null);
+  const [adminPaidTransactions, setAdminPaidTransactions] = useState<PaymentTransactionDoc[]>([]);
 
   const [subdomains, setSubdomains] = useState<SubdomainDoc[]>([]);
   const [loadingSubdomains, setLoadingSubdomains] = useState(false);
@@ -187,6 +207,11 @@ function MainApp() {
   } | null>(null);
   const [scanError, setScanError] = useState('');
   const [simulatingTraffic, setSimulatingTraffic] = useState(false);
+  const [togglingSubId, setTogglingSubId] = useState<string | null>(null);
+  const [adminModerationFeedback, setAdminModerationFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
 
   const isAdminUser = isAuthorizedAdmin(user?.email);
   const currentPlan: 'free' | 'unlimited' = userPlanDoc?.plan === 'unlimited' ? 'unlimited' : 'free';
@@ -444,6 +469,104 @@ function MainApp() {
     return () => unsub();
   }, [authReady, user, isAdminUser]);
 
+  // Admin check for server-only WijayaPay QRIS Payment Gateway configuration (never stored in Firestore)
+  useEffect(() => {
+    if (!authReady || !user || !isAdminUser) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const idToken = await user.getIdToken();
+        const res = await fetch(apiUrl('/api/payment/config'), {
+          headers: {
+            Authorization: `Bearer ${idToken}`,
+          },
+        });
+        const { data, isJson } = await safeJson<{
+          configured?: boolean;
+          nominal?: number;
+          codeMerchantMasked?: string;
+        }>(res);
+        if (!cancelled && res.ok && isJson && data) {
+          setWijayaConfigured(Boolean(data.configured));
+          if (typeof data.nominal === 'number' && data.nominal >= 1000) {
+            setWijayaNominalInput(data.nominal);
+          }
+          if (data.codeMerchantMasked) {
+            setWijayaCodeMerchantInput((prev) => prev || data.codeMerchantMasked || '');
+          }
+        }
+      } catch {
+        // Ignore network error
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, user, isAdminUser]);
+
+  const handleSaveWijayaPayCredentials = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !user.email || !isAdminUser) return;
+    const cleanMerchant = wijayaCodeMerchantInput.trim();
+    const cleanApiKey = wijayaApiKeyInput.trim();
+    const cleanNominal =
+      Number.isFinite(wijayaNominalInput) && wijayaNominalInput >= 1000
+        ? Math.round(wijayaNominalInput)
+        : 10000;
+
+    if (cleanMerchant.length < 2 || cleanApiKey.length < 4) {
+      setWijayaCredsFeedback({
+        type: 'error',
+        text: 'code_merchant dan api_key WijayaPay wajib diisi dengan benar.',
+      });
+      return;
+    }
+
+    setSavingWijayaCreds(true);
+    setWijayaCredsFeedback(null);
+
+    try {
+      const idToken = await user.getIdToken();
+      const res = await fetch(apiUrl('/api/payment/admin/credentials'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          codeMerchant: cleanMerchant,
+          apiKey: cleanApiKey,
+          nominal: cleanNominal,
+        }),
+      });
+      const { data, isJson } = await safeJson<{ message?: string; error?: string }>(res);
+      if (!res.ok || !isJson) {
+        throw new Error(data?.error || 'Gagal mengaktifkan kredensial WijayaPay di server.');
+      }
+
+      setWijayaConfigured(true);
+      setWijayaApiKeyInput('');
+      setWijayaCredsFeedback({
+        type: 'success',
+        text:
+          data?.message ||
+          `Kredensial WijayaPay QRIS (Merchant: ${cleanMerchant}, Nominal: Rp ${cleanNominal.toLocaleString(
+            'id-ID'
+          )}) berhasil diaktifkan di konfigurasi server (tanpa disimpan ke Firestore).`,
+      });
+    } catch (err) {
+      setWijayaCredsFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Gagal mengaktifkan kredensial WijayaPay di server.',
+      });
+    } finally {
+      setSavingWijayaCreds(false);
+    }
+  };
+
   const handleCopyToken = async () => {
     if (!personalApiToken) return;
     try {
@@ -655,10 +778,24 @@ function MainApp() {
       doc(db, 'user_plans', user.uid),
       async (snap) => {
         if (snap.exists()) {
+          const planData = snap.data() as Omit<UserPlanDoc, 'id'>;
           setUserPlanDoc({
             id: snap.id,
-            ...(snap.data() as Omit<UserPlanDoc, 'id'>),
+            ...planData,
           });
+          if (planData.accountStatus !== 'suspended') {
+            getDoc(doc(db, 'public_users', user.uid))
+              .then((pubSnap) => {
+                if (!pubSnap.exists()) {
+                  return setDoc(doc(db, 'public_users', user.uid), {
+                    ownerId: user.uid,
+                    status: 'active',
+                    updatedAt: serverTimestamp(),
+                  });
+                }
+              })
+              .catch(() => {});
+          }
         } else {
           try {
             await setDoc(doc(db, 'user_plans', user.uid), {
@@ -672,6 +809,11 @@ function MainApp() {
               invoiceRef: 'FREE-TIER',
               updatedAt: serverTimestamp(),
             });
+            await setDoc(doc(db, 'public_users', user.uid), {
+              ownerId: user.uid,
+              status: 'active',
+              updatedAt: serverTimestamp(),
+            }).catch(() => {});
           } catch {
             // Ignore race on initial bootstrap
           }
@@ -701,6 +843,22 @@ function MainApp() {
           ...(d.data() as Omit<UserPlanDoc, 'id'>),
         }));
         setAllUserPlans(list);
+        // Backfill /public_users for existing accounts so real-time counter includes all active users
+        list.forEach((uPlan) => {
+          if (!uPlan.ownerId) return;
+          getDoc(doc(db, 'public_users', uPlan.ownerId))
+            .then((pubSnap) => {
+              const targetStatus = uPlan.accountStatus === 'suspended' ? 'suspended' : 'active';
+              if (!pubSnap.exists() || pubSnap.data()?.status !== targetStatus) {
+                return setDoc(doc(db, 'public_users', uPlan.ownerId), {
+                  ownerId: uPlan.ownerId,
+                  status: targetStatus,
+                  updatedAt: serverTimestamp(),
+                });
+              }
+            })
+            .catch(() => {});
+        });
       },
       (err) => {
         handleFirestoreError(err, OperationType.LIST, path);
@@ -708,6 +866,111 @@ function MainApp() {
     );
     return () => unsub();
   }, [authReady, user, isAdminUser]);
+
+  // Per-account Payment History listener (/payment_transactions where ownerId == user.uid)
+  useEffect(() => {
+    if (!authReady || !user) {
+      setUserPayments([]);
+      return;
+    }
+
+    setLoadingUserPayments(true);
+    const path = 'payment_transactions';
+    const q = query(collection(db, path), where('ownerId', '==', user.uid));
+    const unsub = onSnapshot(
+      q,
+      (snapshot) => {
+        const list: PaymentTransactionDoc[] = snapshot.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<PaymentTransactionDoc, 'id'>),
+        }));
+        list.sort((a, b) => {
+          const tA = a.createdAt && typeof a.createdAt.toMillis === 'function' ? a.createdAt.toMillis() : 0;
+          const tB = b.createdAt && typeof b.createdAt.toMillis === 'function' ? b.createdAt.toMillis() : 0;
+          return tB - tA;
+        });
+        setUserPayments(list);
+        setLoadingUserPayments(false);
+      },
+      (err) => {
+        setLoadingUserPayments(false);
+        handleFirestoreError(err, OperationType.LIST, path);
+      }
+    );
+    return () => unsub();
+  }, [authReady, user]);
+
+  // Admin-only Revenue listener (/payment_transactions where statusPembayaran == 'paid')
+  useEffect(() => {
+    if (!authReady || !user || !isAdminUser) {
+      setAdminPaidTransactions([]);
+      return;
+    }
+
+    const path = 'payment_transactions';
+    const q = query(collection(db, path), where('statusPembayaran', '==', 'paid'));
+    const unsub = onSnapshot(
+      q,
+      (snapshot) => {
+        const list: PaymentTransactionDoc[] = snapshot.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<PaymentTransactionDoc, 'id'>),
+        }));
+        setAdminPaidTransactions(list);
+      },
+      (err) => {
+        handleFirestoreError(err, OperationType.LIST, path);
+      }
+    );
+    return () => unsub();
+  }, [authReady, user, isAdminUser]);
+
+  const handleRefreshPaymentTxStatus = async (tx: PaymentTransactionDoc) => {
+    if (!user || checkingTxRefId === tx.refId) return;
+    setCheckingTxRefId(tx.refId);
+    try {
+      const idToken = await user.getIdToken();
+      const res = await fetch(
+        apiUrl(`/api/payment/qris/status?ref_id=${encodeURIComponent(tx.refId)}`),
+        {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${idToken}`,
+          },
+        }
+      );
+      const { data, isJson } = await safeJson<{
+        success?: boolean;
+        status_pembayaran?: 'pending' | 'paid' | 'expired' | 'failed';
+        data?: {
+          trx_reference?: string;
+          total_bayar?: number;
+          total_fee?: number;
+          qr_string?: string;
+          expired?: string;
+        };
+      }>(res);
+      if (res.ok && isJson && data?.status_pembayaran) {
+        const nextStatus = data.status_pembayaran;
+        await updateDoc(doc(db, 'payment_transactions', tx.refId), {
+          statusPembayaran: nextStatus,
+          trxReference: (data.data?.trx_reference || tx.trxReference || tx.refId).slice(0, 100),
+          totalBayar: Number(data.data?.total_bayar || tx.totalBayar || 10000),
+          totalFee: Number(data.data?.total_fee || tx.totalFee || 0),
+          qrString: (data.data?.qr_string || tx.qrString).slice(0, 2048),
+          expired: (data.data?.expired || tx.expired || '-').slice(0, 64),
+          updatedAt: serverTimestamp(),
+        });
+        if (nextStatus === 'paid' && currentPlan !== 'unlimited') {
+          await handleConfirmUpgrade('QRIS WijayaPay', tx.refId);
+        }
+      }
+    } catch {
+      // Ignore transient check error
+    } finally {
+      setCheckingTxRefId(null);
+    }
+  };
 
   // Subdomains listener
   useEffect(() => {
@@ -804,8 +1067,8 @@ function MainApp() {
     }
   };
 
-  // User self-upgrade to Rp 10.000/month Unlimited Plan (+30 days)
-  const handleConfirmUpgrade = async (paymentMethod: string) => {
+  // User self-upgrade to Rp 10.000/month Unlimited Plan (+30 days) after verified QRIS payment
+  const handleConfirmUpgrade = async (paymentMethod: string, customInvoiceRef?: string) => {
     if (!user || !user.email) {
       await loginWithGoogle();
       return;
@@ -814,7 +1077,11 @@ function MainApp() {
       throw new Error('Akun Anda sedang ditangguhkan oleh Administrator.');
     }
 
-    const invoiceRef = `INV-SHRT-${Date.now().toString().slice(-7)}`;
+    const invoiceRef = (
+      customInvoiceRef && customInvoiceRef.trim().length >= 3
+        ? customInvoiceRef.trim()
+        : `INV-SHRT-${Date.now().toString().slice(-7)}`
+    ).slice(0, 100);
     const nextExpiry = new Date(Date.now() + 30 * 86400 * 1000).toISOString().slice(0, 10);
     const path = `user_plans/${user.uid}`;
     try {
@@ -831,7 +1098,7 @@ function MainApp() {
       });
       setClaimFeedback({
         type: 'success',
-        text: `Paket Pro Unlimited aktif hingga ${nextExpiry} [${invoiceRef}].`,
+        text: `Pembayaran QRIS terverifikasi! Paket Pro Unlimited aktif hingga ${nextExpiry} [${invoiceRef}].`,
       });
     } catch (fsErr) {
       handleFirestoreError(fsErr, OperationType.WRITE, path);
@@ -886,6 +1153,11 @@ function MainApp() {
         invoiceRef: `ADM-${Date.now().toString().slice(-6)}`,
         updatedAt: serverTimestamp(),
       });
+      await setDoc(doc(db, 'public_users', targetPlanDoc.ownerId), {
+        ownerId: targetPlanDoc.ownerId,
+        status: nextStatus === 'suspended' ? 'suspended' : 'active',
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
     } catch (fsErr) {
       handleFirestoreError(fsErr, OperationType.UPDATE, path);
     }
@@ -1419,14 +1691,113 @@ function MainApp() {
     sub: SubdomainDoc,
     nextStatus: SubdomainDoc['status']
   ) => {
-    if (!isAdminUser) return;
+    if (!isAdminUser || !user || togglingSubId === sub.id) return;
+    setTogglingSubId(sub.id);
+    setAdminModerationFeedback(null);
+    const targetProxied = nextStatus === 'suspended';
+
     try {
+      const childSnap = await getDocs(collection(db, `subdomains/${sub.id}/records`));
+      const childRecords = childSnap.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          cfRecordId: String(data.cfRecordId || ''),
+          host: String(data.host || '@'),
+          type: String(data.type || 'A'),
+          content: String(data.content || ''),
+          ttl: Number(data.ttl) || 3600,
+        };
+      });
+
+      const idToken = await user.getIdToken();
+      const proxyRes = await fetch('/api/dns/admin/subdomain-proxy', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          subdomainPrefix: sub.subdomain,
+          fullDomain: sub.fullDomain,
+          proxied: targetProxied,
+          primaryRecord: {
+            cfRecordId: sub.cfRecordId,
+            recordType: sub.recordType,
+            targetValue: sub.targetValue,
+            ttl: sub.ttl,
+          },
+          childRecords,
+        }),
+      });
+      const proxyParsed = await safeJson(proxyRes);
+      const proxyData = proxyParsed.data as {
+        error?: string;
+        message?: string;
+        primaryCfRecordId?: string;
+        childRecordIdMap?: Record<string, string>;
+      } | null;
+
+      if (!proxyRes.ok) {
+        throw new Error(
+          proxyData?.error ||
+            'Gagal mengubah mode proxy DNS untuk subdomain tersebut di DNS Engine.'
+        );
+      }
+
+      const nextPrimaryCfId =
+        typeof proxyData?.primaryCfRecordId === 'string' && proxyData.primaryCfRecordId.trim()
+          ? proxyData.primaryCfRecordId.trim().slice(0, 128)
+          : sub.cfRecordId;
+
       await updateDoc(doc(db, 'subdomains', sub.id), {
         status: nextStatus,
+        proxied: targetProxied,
+        cfRecordId: nextPrimaryCfId,
+        ttl: targetProxied ? 1 : sub.ttl > 1 ? sub.ttl : 3600,
         updatedAt: serverTimestamp(),
       });
-    } catch (fsErr) {
-      handleFirestoreError(fsErr, OperationType.UPDATE, `subdomains/${sub.id}`);
+
+      const childIdMap: Record<string, string> =
+        proxyData?.childRecordIdMap && typeof proxyData.childRecordIdMap === 'object'
+          ? proxyData.childRecordIdMap
+          : {};
+
+      for (const childDoc of childSnap.docs) {
+        const cData = childDoc.data();
+        const cType = String(cData.type || '').toUpperCase();
+        if (['A', 'AAAA', 'CNAME'].includes(cType)) {
+          const updatedCfId =
+            typeof childIdMap[childDoc.id] === 'string' && childIdMap[childDoc.id].trim()
+              ? childIdMap[childDoc.id].trim().slice(0, 128)
+              : String(cData.cfRecordId || '').slice(0, 128);
+          await updateDoc(doc(db, `subdomains/${sub.id}/records`, childDoc.id), {
+            proxied: targetProxied,
+            ttl: targetProxied ? 1 : Number(cData.ttl) > 1 ? Number(cData.ttl) : 3600,
+            cfRecordId: updatedCfId,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+
+      setAdminModerationFeedback({
+        type: 'success',
+        text:
+          proxyData?.message ||
+          (targetProxied
+            ? `Subdomain ${sub.fullDomain} berhasil disuspend dan seluruh record A/AAAA/CNAME diubah ke proxied: true.`
+            : `Subdomain ${sub.fullDomain} diaktifkan kembali dan seluruh record A/AAAA/CNAME dikembalikan ke proxied: false (DNS Only).`),
+      });
+    } catch (err) {
+      setAdminModerationFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Terjadi kesalahan saat memperbarui status suspend & proxy DNS.',
+      });
+    } finally {
+      setTogglingSubId(null);
     }
   };
 
@@ -2221,6 +2592,139 @@ function MainApp() {
                   </>
                 )}
               </section>
+
+              {/* Per-Account Payment History & Invoice Section — Crisp Pure White Card */}
+              <section
+                data-aos="fade-up"
+                className="bg-white border border-slate-200 text-[#050816] rounded-2xl shadow-xl shadow-blue-950/30 overflow-hidden"
+              >
+                <div className="p-4 sm:p-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-base font-bold text-[#050816]">
+                      Riwayat Pembayaran &amp; Invoice Akun ({user.email})
+                    </h2>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      Daftar transaksi upgrade Pro Unlimited khusus untuk akun Anda beserta dokumen
+                      invoice resminya.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowUpgradeModal(true)}
+                    className="px-3.5 py-2 bg-[#DCE3FF] hover:bg-blue-200 text-[#1E3A8A] text-xs font-semibold rounded-lg transition-colors whitespace-nowrap self-start sm:self-auto"
+                  >
+                    + Buat Transaksi QRIS
+                  </button>
+                </div>
+
+                {loadingUserPayments ? (
+                  <div className="p-8 text-center text-xs text-slate-500">
+                    Memuat riwayat pembayaran...
+                  </div>
+                ) : userPayments.length === 0 ? (
+                  <div className="p-8 text-center space-y-2">
+                    <div className="text-sm font-semibold text-[#050816]">
+                      Belum ada riwayat transaksi pembayaran di akun ini
+                    </div>
+                    <p className="text-xs text-slate-500">
+                      Transaksi pembayaran QRIS dan invoice Anda akan otomatis tercatat di sini saat
+                      Anda melakukan upgrade ke Pro Unlimited.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-200 bg-[#F4F6FB] text-slate-600 font-semibold">
+                          <th className="py-3 px-4">No. Invoice (Ref ID)</th>
+                          <th className="py-3 px-4">Tanggal</th>
+                          <th className="py-3 px-4">Metode</th>
+                          <th className="py-3 px-4 text-right">Total Bayar</th>
+                          <th className="py-3 px-4">Status</th>
+                          <th className="py-3 px-4 text-right">Invoice</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {userPayments.map((tx) => {
+                          const dateStr =
+                            tx.createdAt && typeof tx.createdAt.toDate === 'function'
+                              ? tx.createdAt.toDate().toLocaleString('id-ID', {
+                                  day: '2-digit',
+                                  month: 'short',
+                                  year: 'numeric',
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })
+                              : tx.expired || '-';
+                          const isCheckingThis = checkingTxRefId === tx.refId;
+                          return (
+                            <tr key={tx.id} className="hover:bg-slate-50 transition-colors">
+                              <td className="py-3.5 px-4 font-mono font-semibold text-[#050816]">
+                                <div>#{tx.refId}</div>
+                                {tx.trxReference && tx.trxReference !== tx.refId && (
+                                  <div className="text-[11px] text-slate-500 font-normal">
+                                    Ref: {tx.trxReference}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-3.5 px-4 font-mono tabular-nums text-slate-600">
+                                {dateStr}
+                              </td>
+                              <td className="py-3.5 px-4 font-mono text-[#1D4ED8] font-semibold">
+                                {tx.paymentMethod}
+                              </td>
+                              <td className="py-3.5 px-4 text-right font-mono tabular-nums font-bold text-[#050816]">
+                                Rp {Number(tx.totalBayar || tx.nominal || 10000).toLocaleString('id-ID')}
+                              </td>
+                              <td className="py-3.5 px-4 font-mono">
+                                <span
+                                  className={`font-bold uppercase ${
+                                    tx.statusPembayaran === 'paid'
+                                      ? 'text-emerald-700'
+                                      : tx.statusPembayaran === 'pending'
+                                      ? 'text-amber-700'
+                                      : 'text-rose-600'
+                                  }`}
+                                >
+                                  {tx.statusPembayaran === 'paid'
+                                    ? 'LUNAS'
+                                    : tx.statusPembayaran === 'pending'
+                                    ? 'PENDING'
+                                    : tx.statusPembayaran}
+                                </span>
+                              </td>
+                              <td className="py-3.5 px-4 text-right">
+                                <div className="inline-flex items-center justify-end gap-1.5">
+                                  {tx.statusPembayaran === 'pending' && (
+                                    <button
+                                      type="button"
+                                      disabled={isCheckingThis}
+                                      onClick={() => handleRefreshPaymentTxStatus(tx)}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#DCE3FF] hover:bg-blue-200 text-[#1E3A8A] font-semibold rounded-lg transition-colors whitespace-nowrap"
+                                    >
+                                      <RefreshCw
+                                        className={`w-3 h-3 ${isCheckingThis ? 'animate-spin' : ''}`}
+                                      />
+                                      <span>{isCheckingThis ? 'Cek...' : 'Cek Status'}</span>
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => setSelectedInvoiceTx(tx)}
+                                    className="px-3 py-1.5 bg-[#091230] text-white font-semibold rounded-lg hover:bg-[#132252] transition-colors whitespace-nowrap"
+                                  >
+                                    Lihat Invoice
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
             </div>
           )}
         </div>
@@ -2401,6 +2905,74 @@ function MainApp() {
                 </button>
               </div>
 
+              {/* 0. Admin Total Revenue Summary (Strictly Based on Successful Transactions Only) */}
+              <section
+                data-aos="fade-up"
+                className="cobalt-card-bg border border-blue-300/25 text-white rounded-2xl p-5 sm:p-6 shadow-xl shadow-blue-950/40 space-y-4"
+              >
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-mono text-blue-200">
+                      Ringkasan Finansial · Real-Time
+                    </div>
+                    <h2 className="font-display text-lg sm:text-xl font-bold text-white mt-0.5">
+                      Total Pendapatan Berdasarkan Transaksi Sukses (QRIS Lunas)
+                    </h2>
+                  </div>
+                  <span className="text-xs font-mono text-blue-100">
+                    Hanya menghitung transaksi berstatus PAID
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div className="p-4 bg-white text-[#050816] rounded-xl border border-slate-200 space-y-1">
+                    <div className="text-xs font-medium text-slate-500">
+                      Total Pendapatan Bersih (Nominal Paket)
+                    </div>
+                    <div className="font-display text-2xl sm:text-3xl font-bold font-mono tabular-nums text-[#1D4ED8]">
+                      Rp{' '}
+                      {adminPaidTransactions
+                        .reduce((acc, tx) => acc + (Number(tx.nominal) || 10000), 0)
+                        .toLocaleString('id-ID')}
+                    </div>
+                    <div className="text-[11px] font-mono text-slate-500">
+                      Akumulasi paket Pro yang sukses dibayar
+                    </div>
+                  </div>
+
+                  <div className="p-4 bg-[#DCE3FF] text-[#050816] rounded-xl border border-blue-200 space-y-1">
+                    <div className="text-xs font-medium text-slate-700">
+                      Total Pembayaran Masuk (Termasuk Fee QRIS)
+                    </div>
+                    <div className="font-display text-2xl sm:text-3xl font-bold font-mono tabular-nums text-[#050816]">
+                      Rp{' '}
+                      {adminPaidTransactions
+                        .reduce(
+                          (acc, tx) => acc + (Number(tx.totalBayar) || Number(tx.nominal) || 10000),
+                          0
+                        )
+                        .toLocaleString('id-ID')}
+                    </div>
+                    <div className="text-[11px] font-mono text-slate-700">
+                      Total gross dari transaksi QRIS sukses
+                    </div>
+                  </div>
+
+                  <div className="p-4 bg-white text-[#050816] rounded-xl border border-slate-200 space-y-1">
+                    <div className="text-xs font-medium text-slate-500">
+                      Jumlah Transaksi Sukses
+                    </div>
+                    <div className="font-display text-2xl sm:text-3xl font-bold font-mono tabular-nums text-emerald-700">
+                      {adminPaidTransactions.length.toLocaleString('id-ID')}{' '}
+                      <span className="text-sm font-normal text-slate-600">Transaksi</span>
+                    </div>
+                    <div className="text-[11px] font-mono text-slate-500">
+                      Status pembayaran terverifikasi lunas
+                    </div>
+                  </div>
+                </div>
+              </section>
+
               {/* 1. Real-Time Subdomain Traffic Chart — Crisp Pure White Card */}
               <section
                 data-aos="fade-up"
@@ -2444,6 +3016,107 @@ function MainApp() {
                     })}
                   </div>
                 )}
+              </section>
+
+              {/* 1B. Admin WijayaPay QRIS Payment Gateway Configuration — Crisp Pure White Card */}
+              <section
+                data-aos="fade-up"
+                data-aos-delay="50"
+                className="bg-white border border-slate-200 text-[#050816] rounded-2xl p-5 sm:p-6 shadow-xl shadow-blue-950/30 space-y-4"
+              >
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-base font-bold text-[#050816]">
+                      Konfigurasi Payment Gateway WijayaPay (Khusus QRIS)
+                    </h2>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      Digunakan untuk pembuatan transaksi QRIS (<span className="font-mono">qr_string</span>) &amp; pengecekan status pembayaran Pro Unlimited dengan signature{' '}
+                      <span className="font-mono text-[#1D4ED8]">
+                        md5(code_merchant + api_key + ref_id)
+                      </span>
+                      .
+                    </p>
+                  </div>
+                  <span
+                    className={`text-xs font-mono font-semibold shrink-0 ${
+                      wijayaConfigured ? 'text-emerald-700' : 'text-amber-700'
+                    }`}
+                  >
+                    {wijayaConfigured
+                      ? 'QRIS Gateway Aktif (Server-Only · Rp 10.000/bln)'
+                      : 'Perlu Kredensial Server'}
+                  </span>
+                </div>
+
+                {wijayaCredsFeedback && (
+                  <div
+                    className={`p-3.5 rounded-xl border text-xs font-medium ${
+                      wijayaCredsFeedback.type === 'success'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : 'bg-rose-50 border-rose-200 text-rose-800'
+                    }`}
+                  >
+                    {wijayaCredsFeedback.text}
+                  </div>
+                )}
+
+                <form
+                  onSubmit={handleSaveWijayaPayCredentials}
+                  className="grid grid-cols-1 md:grid-cols-12 gap-3.5 items-end"
+                >
+                  <div className="md:col-span-3">
+                    <label className="block text-xs font-medium text-slate-600 mb-1.5">
+                      Code Merchant (code_merchant)
+                    </label>
+                    <input
+                      type="text"
+                      value={wijayaCodeMerchantInput}
+                      onChange={(e) => setWijayaCodeMerchantInput(e.target.value)}
+                      placeholder="WP..."
+                      required
+                      className="w-full px-3.5 py-2.5 text-xs font-mono bg-[#F4F6FB] border border-slate-200 rounded-lg text-[#050816] focus:border-[#2563EB] focus:bg-white focus:outline-none"
+                    />
+                  </div>
+                  <div className="md:col-span-4">
+                    <label className="block text-xs font-medium text-slate-600 mb-1.5">
+                      WijayaPay API Key (api_key · Server-Only)
+                    </label>
+                    <input
+                      type="password"
+                      value={wijayaApiKeyInput}
+                      onChange={(e) => setWijayaApiKeyInput(e.target.value)}
+                      placeholder={
+                        wijayaConfigured
+                          ? '•••••••••••••••• (Aktif di Server, Tidak di Firestore)'
+                          : 'Masukkan API Key WijayaPay'
+                      }
+                      required
+                      className="w-full px-3.5 py-2.5 text-xs font-mono bg-[#F4F6FB] border border-slate-200 rounded-lg text-[#050816] focus:border-[#2563EB] focus:bg-white focus:outline-none"
+                    />
+                  </div>
+                  <div className="md:col-span-2">
+                    <label className="block text-xs font-medium text-slate-600 mb-1.5">
+                      Nominal Pro (IDR)
+                    </label>
+                    <input
+                      type="number"
+                      min={1000}
+                      step={500}
+                      value={wijayaNominalInput}
+                      onChange={(e) => setWijayaNominalInput(Number(e.target.value) || 10000)}
+                      className="w-full px-3.5 py-2.5 text-xs font-mono bg-[#F4F6FB] border border-slate-200 rounded-lg text-[#050816] focus:border-[#2563EB] focus:bg-white focus:outline-none"
+                    />
+                  </div>
+                  <div className="md:col-span-3">
+                    <button
+                      type="submit"
+                      disabled={savingWijayaCreds}
+                      className="w-full py-2.5 px-4 bg-[#091230] text-white text-xs font-semibold rounded-lg hover:bg-[#132252] disabled:opacity-50 transition-colors whitespace-nowrap"
+                    >
+                      {savingWijayaCreds ? 'Menyimpan...' : 'Aktifkan di Server'}
+                    </button>
+                  </div>
+                </form>
               </section>
 
               {/* 2. Admin User Accounts & Pro Access Management Table — Crisp Pure White Card */}
@@ -2562,11 +3235,36 @@ function MainApp() {
                 data-aos-delay="140"
                 className="bg-white border border-slate-200 text-[#050816] rounded-2xl shadow-xl shadow-blue-950/30 overflow-hidden"
               >
-                <div className="p-4 sm:p-5 border-b border-slate-200">
-                  <h3 className="text-base font-bold text-[#050816]">
-                    Moderasi &amp; Suspend Subdomain User
-                  </h3>
+                <div className="p-4 sm:p-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                  <div>
+                    <h3 className="text-base font-bold text-[#050816]">
+                      Moderasi &amp; Suspend Subdomain User
+                    </h3>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      Saat disuspend, record utama dan seluruh sub-record A/AAAA/CNAME otomatis diubah ke{' '}
+                      <span className="font-mono font-semibold text-rose-700">proxied: true</span> agar halaman suspend tampil. Saat diaktifkan kembali, otomatis kembali ke{' '}
+                      <span className="font-mono font-semibold text-[#2563EB]">proxied: false</span> (DNS Only).
+                    </p>
+                  </div>
                 </div>
+                {adminModerationFeedback && (
+                  <div
+                    className={`mx-4 sm:mx-5 mt-4 p-3 rounded-xl border text-xs font-medium flex items-center justify-between gap-3 ${
+                      adminModerationFeedback.type === 'success'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : 'bg-rose-50 border-rose-200 text-rose-700'
+                    }`}
+                  >
+                    <span>{adminModerationFeedback.text}</span>
+                    <button
+                      type="button"
+                      onClick={() => setAdminModerationFeedback(null)}
+                      className="text-[11px] font-semibold underline shrink-0"
+                    >
+                      Tutup
+                    </button>
+                  </div>
+                )}
                 {subdomains.length === 0 ? (
                   <div className="p-8 text-center text-xs text-slate-500">
                     Tidak ada subdomain untuk dimoderasi.
@@ -2577,69 +3275,88 @@ function MainApp() {
                       <thead>
                         <tr className="border-b border-slate-200 bg-[#F4F6FB] text-slate-600 font-semibold">
                           <th className="py-3 px-4">Subdomain</th>
-                          <th className="py-3 px-4">Target DNS</th>
+                          <th className="py-3 px-4">Target DNS &amp; Mode Proxy</th>
                           <th className="py-3 px-4">Pemilik</th>
                           <th className="py-3 px-4">Status</th>
                           <th className="py-3 px-4 text-right">Kontrol Domain</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-200">
-                        {subdomains.map((sub) => (
-                          <tr key={sub.id} className="hover:bg-slate-50">
-                            <td className="py-3 px-4 font-mono font-semibold text-[#050816]">
-                              {sub.fullDomain}
-                            </td>
-                            <td className="py-3 px-4 font-mono text-slate-700">
-                              <strong className="text-[#2563EB]">{sub.recordType}</strong> →{' '}
-                              {sub.targetValue}
-                            </td>
-                            <td className="py-3 px-4 font-mono text-slate-500">
-                              {sub.ownerEmail}
-                            </td>
-                            <td className="py-3 px-4 font-mono">
-                              <span
-                                className={
-                                  sub.status === 'suspended'
-                                    ? 'text-rose-600 font-bold'
-                                    : sub.status === 'flagged'
-                                    ? 'text-amber-700 font-semibold'
-                                    : 'text-emerald-700 font-semibold'
-                                }
-                              >
-                                {sub.status}
-                              </span>
-                            </td>
-                            <td className="py-3 px-4 text-right">
-                              <div className="inline-flex items-center justify-end gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => navigateTo('visit', sub.subdomain)}
-                                  className="px-2.5 py-1.5 bg-[#F4F6FB] border border-slate-200 hover:bg-slate-100 text-[#050816] font-semibold rounded-lg whitespace-nowrap transition-colors"
+                        {subdomains.map((sub) => {
+                          const isRowLoading = togglingSubId === sub.id;
+                          const isSubProxied = Boolean(sub.proxied || sub.status === 'suspended');
+                          return (
+                            <tr key={sub.id} className="hover:bg-slate-50">
+                              <td className="py-3 px-4 font-mono font-semibold text-[#050816]">
+                                {sub.fullDomain}
+                              </td>
+                              <td className="py-3 px-4 font-mono text-slate-700">
+                                <div>
+                                  <strong className="text-[#2563EB]">{sub.recordType}</strong> →{' '}
+                                  {sub.targetValue}
+                                </div>
+                                <div className="mt-0.5 text-[11px]">
+                                  {isSubProxied ? (
+                                    <span className="text-rose-600 font-semibold">
+                                      proxied: true (Halaman Suspend Aktif)
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-500">
+                                      proxied: false (DNS Only · Web User)
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="py-3 px-4 font-mono text-slate-500">
+                                {sub.ownerEmail}
+                              </td>
+                              <td className="py-3 px-4 font-mono">
+                                <span
+                                  className={
+                                    sub.status === 'suspended'
+                                      ? 'text-rose-600 font-bold'
+                                      : sub.status === 'flagged'
+                                      ? 'text-amber-700 font-semibold'
+                                      : 'text-emerald-700 font-semibold'
+                                  }
                                 >
-                                  Lihat
-                                </button>
-                                {sub.status !== 'active' && (
+                                  {sub.status}
+                                </span>
+                              </td>
+                              <td className="py-3 px-4 text-right">
+                                <div className="inline-flex items-center justify-end gap-1.5">
                                   <button
                                     type="button"
-                                    onClick={() => handleToggleSubdomainStatus(sub, 'active')}
-                                    className="px-2.5 py-1.5 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 text-emerald-800 font-semibold rounded-lg whitespace-nowrap transition-colors"
+                                    onClick={() => navigateTo('visit', sub.subdomain)}
+                                    className="px-2.5 py-1.5 bg-[#F4F6FB] border border-slate-200 hover:bg-slate-100 text-[#050816] font-semibold rounded-lg whitespace-nowrap transition-colors"
                                   >
-                                    Aktifkan
+                                    Lihat
                                   </button>
-                                )}
-                                {sub.status !== 'suspended' && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleToggleSubdomainStatus(sub, 'suspended')}
-                                    className="px-2.5 py-1.5 bg-rose-50 border border-rose-200 hover:bg-rose-100 text-rose-700 font-semibold rounded-lg whitespace-nowrap transition-colors"
-                                  >
-                                    Suspend
-                                  </button>
-                                )}
-                              </div>
-                            </td>
-                          </tr>
-                        ))}
+                                  {sub.status !== 'active' && (
+                                    <button
+                                      type="button"
+                                      disabled={isRowLoading}
+                                      onClick={() => handleToggleSubdomainStatus(sub, 'active')}
+                                      className="px-2.5 py-1.5 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 disabled:opacity-50 text-emerald-800 font-semibold rounded-lg whitespace-nowrap transition-colors"
+                                    >
+                                      {isRowLoading ? 'Memproses...' : 'Aktifkan (proxied: false)'}
+                                    </button>
+                                  )}
+                                  {sub.status !== 'suspended' && (
+                                    <button
+                                      type="button"
+                                      disabled={isRowLoading}
+                                      onClick={() => handleToggleSubdomainStatus(sub, 'suspended')}
+                                      className="px-2.5 py-1.5 bg-rose-50 border border-rose-200 hover:bg-rose-100 disabled:opacity-50 text-rose-700 font-semibold rounded-lg whitespace-nowrap transition-colors"
+                                    >
+                                      {isRowLoading ? 'Memproses...' : 'Suspend (proxied: true)'}
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -2744,9 +3461,18 @@ function MainApp() {
       {showUpgradeModal && (
         <UpgradePlanModal
           currentPlan={currentPlan}
+          user={user}
           userEmail={user?.email || ''}
           onClose={() => setShowUpgradeModal(false)}
           onConfirmUpgrade={handleConfirmUpgrade}
+        />
+      )}
+
+      {selectedInvoiceTx && (
+        <PaymentInvoiceModal
+          transaction={selectedInvoiceTx}
+          rootDomain={dnsStatus.rootDomain}
+          onClose={() => setSelectedInvoiceTx(null)}
         />
       )}
     </div>

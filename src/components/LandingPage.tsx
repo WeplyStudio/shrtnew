@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Search,
   ArrowRight,
@@ -12,7 +12,10 @@ import {
   KeyRound,
   ArrowUpRight,
   Sparkles,
+  Users,
 } from 'lucide-react';
+import { collection, onSnapshot } from 'firebase/firestore';
+import { db } from '../firebase';
 
 interface LandingPageProps {
   rootDomain: string;
@@ -314,6 +317,73 @@ export const LandingPage: React.FC<LandingPageProps> = ({
   const [activeCategory, setActiveCategory] = useState<ShowcaseCategory>('Unggulan');
   const [openFaqIndex, setOpenFaqIndex] = useState<number | null>(0);
 
+  // Real-time Firestore state for Total Active Subdomains & Total Active Users
+  const [activeSubdomainsCount, setActiveSubdomainsCount] = useState<number | null>(null);
+  const [activeSubdomainOwners, setActiveSubdomainOwners] = useState<string[]>([]);
+  const [publicUserMap, setPublicUserMap] = useState<Record<string, 'active' | 'suspended'>>({});
+
+  useEffect(() => {
+    const unsubSubdomains = onSnapshot(
+      collection(db, 'subdomains'),
+      (snapshot) => {
+        let activeCount = 0;
+        const owners = new Set<string>();
+        snapshot.docs.forEach((d) => {
+          const data = d.data() as { status?: string; ownerId?: string };
+          if (data.status === 'active') {
+            activeCount += 1;
+            if (data.ownerId && String(data.ownerId).trim()) {
+              owners.add(String(data.ownerId).trim());
+            }
+          }
+        });
+        setActiveSubdomainsCount(activeCount);
+        setActiveSubdomainOwners(Array.from(owners));
+      },
+      () => {
+        // Fallback if offline
+      }
+    );
+
+    const unsubPublicUsers = onSnapshot(
+      collection(db, 'public_users'),
+      (snapshot) => {
+        const nextMap: Record<string, 'active' | 'suspended'> = {};
+        snapshot.docs.forEach((d) => {
+          const data = d.data() as { ownerId?: string; status?: string };
+          const uid = (data.ownerId || d.id || '').trim();
+          if (uid) {
+            nextMap[uid] = data.status === 'suspended' ? 'suspended' : 'active';
+          }
+        });
+        setPublicUserMap(nextMap);
+      },
+      () => {
+        // Fallback if offline
+      }
+    );
+
+    return () => {
+      unsubSubdomains();
+      unsubPublicUsers();
+    };
+  }, []);
+
+  const activeUsersCount = useMemo(() => {
+    const activeSet = new Set<string>();
+    Object.entries(publicUserMap).forEach(([uid, status]) => {
+      if (status === 'active') {
+        activeSet.add(uid);
+      }
+    });
+    activeSubdomainOwners.forEach((uid) => {
+      if (publicUserMap[uid] !== 'suspended') {
+        activeSet.add(uid);
+      }
+    });
+    return activeSet.size;
+  }, [publicUserMap, activeSubdomainOwners]);
+
   const visibleShowcase = useMemo(() => {
     if (activeCategory === 'Unggulan') {
       return CURATED_SUBDOMAINS.filter((item) => item.featured);
@@ -404,6 +474,57 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 {cat}
               </button>
             ))}
+          </div>
+
+          {/* Unified Frosted Glass Real-Time Metrics Bar integrated below Hero Search */}
+          <div
+            data-aos="fade-up"
+            data-aos-delay="220"
+            className="mt-6 max-w-2xl mx-auto p-1.5 rounded-2xl frosted-search-frame backdrop-blur-md"
+          >
+            <div className="grid grid-cols-2 divide-x divide-white/15 rounded-xl bg-[#071138]/55 border border-white/15 px-3 py-3 sm:px-6 sm:py-3.5 text-left">
+              <div className="flex items-center gap-3 pr-3 sm:pr-5 min-w-0">
+                <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-white/12 border border-white/20 text-sky-200 flex items-center justify-center shrink-0">
+                  <Globe className="w-4 h-4 sm:w-5 sm:h-5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-baseline gap-2">
+                    <span className="font-mono text-xl sm:text-2xl font-bold tabular-nums text-white leading-none">
+                      {activeSubdomainsCount === null
+                        ? '...'
+                        : activeSubdomainsCount.toLocaleString('id-ID')}
+                    </span>
+                    <span className="hidden sm:inline font-mono text-[11px] text-sky-200/90 truncate">
+                      .{rootDomain}
+                    </span>
+                  </div>
+                  <div className="text-[11px] sm:text-xs text-blue-100/80 truncate mt-1">
+                    Total Subdomain Aktif
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-3 pl-3 sm:pl-6 min-w-0">
+                <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-white/12 border border-white/20 text-sky-200 flex items-center justify-center shrink-0">
+                  <Users className="w-4 h-4 sm:w-5 sm:h-5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-baseline gap-2">
+                    <span className="font-mono text-xl sm:text-2xl font-bold tabular-nums text-white leading-none">
+                      {activeSubdomainsCount === null
+                        ? '...'
+                        : activeUsersCount.toLocaleString('id-ID')}
+                    </span>
+                    <span className="hidden sm:inline font-mono text-[11px] text-sky-200/90 truncate">
+                      Real-Time
+                    </span>
+                  </div>
+                  <div className="text-[11px] sm:text-xs text-blue-100/80 truncate mt-1">
+                    Total User Aktif
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
 

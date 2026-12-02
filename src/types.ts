@@ -81,3 +81,36 @@ export interface CloudflareStatus {
   nameservers: string[];
   message: string;
 }
+
+export interface WijayaPayQrisResponseData {
+  payment_name: string;
+  payment_method: 'QRIS';
+  nominal?: number;
+  total_bayar: number;
+  total_fee: number;
+  total_diterima: number;
+  ref_id: string;
+  trx_reference: string;
+  expired: string;
+  callback_url: string;
+  qr_image: string;
+  qr_string: string;
+}
+
+export interface PaymentTransactionDoc {
+  id: string;
+  ownerId: string;
+  email: string;
+  refId: string;
+  trxReference: string;
+  paymentMethod: 'QRIS';
+  nominal: number;
+  totalBayar: number;
+  totalFee: number;
+  qrString: string;
+  expired: string;
+  statusPembayaran: 'pending' | 'paid' | 'expired' | 'failed';
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+

@@ -154,6 +154,44 @@ service cloud.firestore {
       data.updatedAt is timestamp;
     }
 
+    function isValidPublicUser(data) {
+      return data.keys().hasAll([
+        'ownerId', 'status', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'ownerId', 'status', 'updatedAt'
+      ]) &&
+      data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.status is string && data.status in ['active', 'suspended'] &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidPaymentTransaction(data) {
+      return data.keys().hasAll([
+        'ownerId', 'email', 'refId', 'trxReference', 'paymentMethod',
+        'nominal', 'totalBayar', 'totalFee', 'qrString', 'expired',
+        'statusPembayaran', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'ownerId', 'email', 'refId', 'trxReference', 'paymentMethod',
+        'nominal', 'totalBayar', 'totalFee', 'qrString', 'expired',
+        'statusPembayaran', 'createdAt', 'updatedAt'
+      ]) &&
+      data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+      data.refId is string && data.refId.size() >= 3 && data.refId.size() <= 100 && data.refId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.trxReference is string && data.trxReference.size() >= 1 && data.trxReference.size() <= 100 &&
+      data.paymentMethod is string && data.paymentMethod == 'QRIS' &&
+      data.nominal is number && data.nominal >= 1000 && data.nominal <= 100000000 &&
+      data.totalBayar is number && data.totalBayar >= 1000 && data.totalBayar <= 100000000 &&
+      data.totalFee is number && data.totalFee >= 0 && data.totalFee <= 100000000 &&
+      data.qrString is string && data.qrString.size() >= 5 && data.qrString.size() <= 2048 &&
+      data.expired is string && data.expired.size() >= 1 && data.expired.size() <= 64 &&
+      data.statusPembayaran is string && data.statusPembayaran in ['pending', 'paid', 'expired', 'failed'] &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
     // Admins Collection
     match /admins/{adminId} {
       allow get: if isSignedIn() && isValidId(adminId) && (request.auth.uid == adminId || isAdmin());
@@ -181,6 +219,47 @@ service cloud.firestore {
           'apiToken', 'zoneId', 'rootDomain', 'authEmail', 'updatedBy', 'updatedAt'
         ]) &&
         isAdmin();
+
+      allow delete: if false;
+    }
+
+    // Payment Transactions Collection (WijayaPay QRIS Orders)
+    match /payment_transactions/{refId} {
+      allow get: if isSignedIn() && isValidId(refId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isSignedIn() &&
+        isValidId(refId) &&
+        isValidPaymentTransaction(incoming()) &&
+        incoming().refId == refId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          (incoming().ownerId == request.auth.uid &&
+            incoming().email == request.auth.token.email
+          ) ||
+          isAdmin()
+        );
+
+      allow update: if isSignedIn() &&
+        isValidId(refId) &&
+        isValidPaymentTransaction(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().email == existing().email &&
+        incoming().refId == existing().refId &&
+        incoming().paymentMethod == existing().paymentMethod &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          (existing().ownerId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'statusPembayaran', 'trxReference', 'totalBayar', 'totalFee', 'qrString', 'expired', 'updatedAt'
+            ])
+          ) ||
+          (isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'statusPembayaran', 'trxReference', 'totalBayar', 'totalFee', 'qrString', 'expired', 'updatedAt'
+            ])
+          )
+        );
 
       allow delete: if false;
     }
@@ -260,10 +339,37 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // Public Users Collection (Non-PII presence records for real-time active user counter on Landing Page)
+    match /public_users/{userId} {
+      allow get: if isValidId(userId);
+      allow list: if true;
+
+      allow create: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidPublicUser(incoming()) &&
+        incoming().ownerId == userId &&
+        incoming().updatedAt == request.time && (
+          (request.auth.uid == userId && incoming().status == 'active') ||
+          isAdmin()
+        );
+
+      allow update: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidPublicUser(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) && (
+          (request.auth.uid == userId && existing().status == 'active' && incoming().status == 'active') ||
+          isAdmin()
+        );
+
+      allow delete: if false;
+    }
+
     // Subdomains Collection
     match /subdomains/{subdomainId} {
       allow get: if isValidId(subdomainId);
-      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if true;
 
       allow create: if isSignedIn() &&
         isValidId(subdomainId) &&
