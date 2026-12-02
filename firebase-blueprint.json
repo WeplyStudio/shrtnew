@@ -1,0 +1,346 @@
+{
+  "entities": {
+    "Subdomain": {
+      "title": "Subdomain",
+      "description": "A user-registered subdomain with primary target and real-time traffic metrics.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the subdomain owner.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerEmail": {
+          "type": "string",
+          "description": "Email address of the owner for administrative moderation.",
+          "maxLength": 254
+        },
+        "subdomain": {
+          "type": "string",
+          "description": "The subdomain prefix label (e.g. 'tokoku').",
+          "minLength": 2,
+          "maxLength": 63,
+          "pattern": "^[a-z0-9\\-]+$"
+        },
+        "rootDomain": {
+          "type": "string",
+          "description": "The root zone domain (e.g. 'shrt.ai.id').",
+          "maxLength": 100
+        },
+        "fullDomain": {
+          "type": "string",
+          "description": "Fully qualified domain name (e.g. 'tokoku.shrt.ai.id').",
+          "maxLength": 165
+        },
+        "recordType": {
+          "type": "string",
+          "description": "Primary DNS record type.",
+          "enum": ["A", "AAAA", "CNAME", "TXT"]
+        },
+        "targetValue": {
+          "type": "string",
+          "description": "IPv4, IPv6, hostname, or 'parking' when newly generated and unconnected.",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "ttl": {
+          "type": "number",
+          "description": "Time-to-live in seconds (1 for Auto)."
+        },
+        "proxied": {
+          "type": "boolean",
+          "description": "Whether Cloudflare CDN and WAF proxy is active."
+        },
+        "status": {
+          "type": "string",
+          "description": "Operational and moderation status of the subdomain.",
+          "enum": ["active", "flagged", "suspended"]
+        },
+        "securityScore": {
+          "type": "number",
+          "description": "Automated safety score from 0 to 100."
+        },
+        "securityVerdict": {
+          "type": "string",
+          "description": "Automated scan verdict.",
+          "enum": ["safe", "suspicious", "malicious"]
+        },
+        "securityReason": {
+          "type": "string",
+          "description": "Summary reason from URL threat scanner.",
+          "maxLength": 500
+        },
+        "requests24h": {
+          "type": "number",
+          "description": "Total HTTP requests in the last 24 hours."
+        },
+        "bandwidthMb24h": {
+          "type": "number",
+          "description": "Total bandwidth in megabytes in the last 24 hours."
+        },
+        "blockedThreats24h": {
+          "type": "number",
+          "description": "WAF blocked threats in the last 24 hours."
+        },
+        "latencyMs": {
+          "type": "number",
+          "description": "Average edge response latency in milliseconds."
+        },
+        "cfRecordId": {
+          "type": "string",
+          "description": "Cloudflare DNS record identifier.",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last modification."
+        }
+      },
+      "required": [
+        "ownerId",
+        "ownerEmail",
+        "subdomain",
+        "rootDomain",
+        "fullDomain",
+        "recordType",
+        "targetValue",
+        "ttl",
+        "proxied",
+        "status",
+        "securityScore",
+        "securityVerdict",
+        "securityReason",
+        "requests24h",
+        "bandwidthMb24h",
+        "blockedThreats24h",
+        "latencyMs",
+        "cfRecordId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DnsRecord": {
+      "title": "DnsRecord",
+      "description": "An individual DNS record under a registered subdomain.",
+      "type": "object",
+      "properties": {
+        "subdomainId": {
+          "type": "string",
+          "description": "ID of the parent subdomain document.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "host": {
+          "type": "string",
+          "description": "Record host name (e.g. '@', 'www', 'api').",
+          "minLength": 1,
+          "maxLength": 165
+        },
+        "type": {
+          "type": "string",
+          "description": "DNS record type.",
+          "enum": ["A", "AAAA", "CNAME", "TXT", "MX"]
+        },
+        "content": {
+          "type": "string",
+          "description": "Record target content or IP.",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "ttl": {
+          "type": "number",
+          "description": "TTL in seconds (1 = Auto)."
+        },
+        "proxied": {
+          "type": "boolean",
+          "description": "Whether Cloudflare proxy is enabled."
+        },
+        "cfRecordId": {
+          "type": "string",
+          "description": "Cloudflare DNS record ID.",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last modification."
+        }
+      },
+      "required": [
+        "subdomainId",
+        "ownerId",
+        "host",
+        "type",
+        "content",
+        "ttl",
+        "proxied",
+        "cfRecordId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SecurityScan": {
+      "title": "SecurityScan",
+      "description": "Automated URL threat scan record for phishing and malware detection.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user who initiated the scan.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "targetUrl": {
+          "type": "string",
+          "description": "The scanned URL or domain.",
+          "minLength": 3,
+          "maxLength": 500
+        },
+        "domain": {
+          "type": "string",
+          "description": "Extracted hostname.",
+          "minLength": 2,
+          "maxLength": 165
+        },
+        "verdict": {
+          "type": "string",
+          "description": "Scan verdict classification.",
+          "enum": ["safe", "suspicious", "malicious"]
+        },
+        "riskScore": {
+          "type": "number",
+          "description": "Risk score from 0 (clean) to 100 (critical threat)."
+        },
+        "threatTypes": {
+          "type": "string",
+          "description": "Comma-separated threat categories found (or 'None').",
+          "maxLength": 200
+        },
+        "summary": {
+          "type": "string",
+          "description": "Detailed security inspection summary.",
+          "maxLength": 600
+        },
+        "sslValid": {
+          "type": "boolean",
+          "description": "Whether HTTPS/TLS configuration appears valid."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when scan completed."
+        }
+      },
+      "required": [
+        "ownerId",
+        "targetUrl",
+        "domain",
+        "verdict",
+        "riskScore",
+        "threatTypes",
+        "summary",
+        "sslValid",
+        "createdAt"
+      ]
+    },
+    "UserPlan": {
+      "title": "UserPlan",
+      "description": "User account profile, status (active/suspended), and subscription plan (Free 1 subdomain vs Rp 10.000/month Unlimited Pro).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "description": "User email.",
+          "maxLength": 254
+        },
+        "plan": {
+          "type": "string",
+          "description": "Subscription tier.",
+          "enum": ["free", "unlimited"]
+        },
+        "accountStatus": {
+          "type": "string",
+          "description": "Whether the user account is active or suspended by admin.",
+          "enum": ["active", "suspended"]
+        },
+        "proExpiresAt": {
+          "type": "string",
+          "description": "ISO date string of Pro expiration or 'none'.",
+          "maxLength": 40
+        },
+        "priceIdr": {
+          "type": "number",
+          "description": "Monthly price in IDR (0 or 10000)."
+        },
+        "paymentMethod": {
+          "type": "string",
+          "description": "Selected payment method or Admin Grant label.",
+          "maxLength": 60
+        },
+        "invoiceRef": {
+          "type": "string",
+          "description": "Payment reference code.",
+          "maxLength": 100
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of plan or status modification."
+        }
+      },
+      "required": [
+        "ownerId",
+        "email",
+        "plan",
+        "accountStatus",
+        "proExpiresAt",
+        "priceIdr",
+        "paymentMethod",
+        "invoiceRef",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/subdomains/{subdomainId}": {
+      "schema": { "$ref": "#/entities/Subdomain" },
+      "description": "Registered subdomains with DNS state, security status, and traffic metrics."
+    },
+    "/subdomains/{subdomainId}/records/{recordId}": {
+      "schema": { "$ref": "#/entities/DnsRecord" },
+      "description": "Additional DNS records belonging to a specific subdomain."
+    },
+    "/security_scans/{scanId}": {
+      "schema": { "$ref": "#/entities/SecurityScan" },
+      "description": "URL phishing and malware scan logs."
+    },
+    "/user_plans/{userId}": {
+      "schema": { "$ref": "#/entities/UserPlan" },
+      "description": "User subscription plan, Pro expiration, and account suspension state."
+    }
+  }
+}

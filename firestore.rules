@@ -1,0 +1,279 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Global Primitives
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.email == 'weply.my.id@gmail.com' ||
+        request.auth.token.email == 'matchboxdevelopment@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // Entity Blueprint Validators
+    function isValidSubdomain(data) {
+      return data.keys().hasAll([
+        'ownerId', 'ownerEmail', 'subdomain', 'rootDomain', 'fullDomain',
+        'recordType', 'targetValue', 'ttl', 'proxied', 'status',
+        'securityScore', 'securityVerdict', 'securityReason',
+        'requests24h', 'bandwidthMb24h', 'blockedThreats24h', 'latencyMs',
+        'cfRecordId', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'ownerId', 'ownerEmail', 'subdomain', 'rootDomain', 'fullDomain',
+        'recordType', 'targetValue', 'ttl', 'proxied', 'status',
+        'securityScore', 'securityVerdict', 'securityReason',
+        'requests24h', 'bandwidthMb24h', 'blockedThreats24h', 'latencyMs',
+        'cfRecordId', 'createdAt', 'updatedAt'
+      ]) &&
+      data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 254 &&
+      data.subdomain is string && data.subdomain.size() >= 2 && data.subdomain.size() <= 63 && data.subdomain.matches('^[a-z0-9\\-]+$') &&
+      data.rootDomain is string && data.rootDomain.size() >= 3 && data.rootDomain.size() <= 100 &&
+      data.fullDomain is string && data.fullDomain.size() >= 5 && data.fullDomain.size() <= 165 &&
+      data.recordType is string && data.recordType in ['A', 'AAAA', 'CNAME', 'TXT'] &&
+      data.targetValue is string && data.targetValue.size() >= 1 && data.targetValue.size() <= 255 &&
+      data.ttl is number && data.ttl >= 1 && data.ttl <= 86400 &&
+      data.proxied is bool &&
+      data.status is string && data.status in ['active', 'flagged', 'suspended'] &&
+      data.securityScore is number && data.securityScore >= 0 && data.securityScore <= 100 &&
+      data.securityVerdict is string && data.securityVerdict in ['safe', 'suspicious', 'malicious'] &&
+      data.securityReason is string && data.securityReason.size() >= 1 && data.securityReason.size() <= 500 &&
+      data.requests24h is number && data.requests24h >= 0 &&
+      data.bandwidthMb24h is number && data.bandwidthMb24h >= 0 &&
+      data.blockedThreats24h is number && data.blockedThreats24h >= 0 &&
+      data.latencyMs is number && data.latencyMs >= 0 &&
+      data.cfRecordId is string && data.cfRecordId.size() >= 1 && data.cfRecordId.size() <= 128 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidDnsRecord(data) {
+      return data.keys().hasAll([
+        'subdomainId', 'ownerId', 'host', 'type', 'content', 'ttl', 'proxied', 'cfRecordId', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'subdomainId', 'ownerId', 'host', 'type', 'content', 'ttl', 'proxied', 'cfRecordId', 'createdAt', 'updatedAt'
+      ]) &&
+      data.subdomainId is string && data.subdomainId.size() >= 1 && data.subdomainId.size() <= 128 && data.subdomainId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.host is string && data.host.size() >= 1 && data.host.size() <= 165 &&
+      data.type is string && data.type in ['A', 'AAAA', 'CNAME', 'TXT', 'MX'] &&
+      data.content is string && data.content.size() >= 1 && data.content.size() <= 255 &&
+      data.ttl is number && data.ttl >= 1 && data.ttl <= 86400 &&
+      data.proxied is bool &&
+      data.cfRecordId is string && data.cfRecordId.size() >= 1 && data.cfRecordId.size() <= 128 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidSecurityScan(data) {
+      return data.keys().hasAll([
+        'ownerId', 'targetUrl', 'domain', 'verdict', 'riskScore', 'threatTypes', 'summary', 'sslValid', 'createdAt'
+      ]) &&
+      data.keys().hasOnly([
+        'ownerId', 'targetUrl', 'domain', 'verdict', 'riskScore', 'threatTypes', 'summary', 'sslValid', 'createdAt'
+      ]) &&
+      data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.targetUrl is string && data.targetUrl.size() >= 3 && data.targetUrl.size() <= 500 &&
+      data.domain is string && data.domain.size() >= 2 && data.domain.size() <= 165 &&
+      data.verdict is string && data.verdict in ['safe', 'suspicious', 'malicious'] &&
+      data.riskScore is number && data.riskScore >= 0 && data.riskScore <= 100 &&
+      data.threatTypes is string && data.threatTypes.size() >= 1 && data.threatTypes.size() <= 200 &&
+      data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 600 &&
+      data.sslValid is bool &&
+      data.createdAt is timestamp;
+    }
+
+    function isValidUserPlan(data) {
+      return data.keys().hasAll([
+        'ownerId', 'email', 'plan', 'accountStatus', 'proExpiresAt', 'priceIdr', 'paymentMethod', 'invoiceRef', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'ownerId', 'email', 'plan', 'accountStatus', 'proExpiresAt', 'priceIdr', 'paymentMethod', 'invoiceRef', 'updatedAt'
+      ]) &&
+      data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+      data.plan is string && data.plan in ['free', 'unlimited'] &&
+      data.accountStatus is string && data.accountStatus in ['active', 'suspended'] &&
+      data.proExpiresAt is string && data.proExpiresAt.size() >= 4 && data.proExpiresAt.size() <= 40 &&
+      data.priceIdr is number && data.priceIdr in [0, 10000] &&
+      data.paymentMethod is string && data.paymentMethod.size() >= 2 && data.paymentMethod.size() <= 60 &&
+      data.invoiceRef is string && data.invoiceRef.size() >= 3 && data.invoiceRef.size() <= 100 &&
+      data.updatedAt is timestamp;
+    }
+
+    // Admins Collection
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && (request.auth.uid == adminId || isAdmin());
+      allow list, create, update, delete: if false;
+    }
+
+    // User Plans Collection (1 Free Subdomain vs Rp 10.000/month Unlimited + Account Status)
+    match /user_plans/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidUserPlan(incoming()) &&
+        incoming().updatedAt == request.time && (
+          (request.auth.uid == userId &&
+            incoming().ownerId == request.auth.uid &&
+            incoming().email == request.auth.token.email &&
+            incoming().accountStatus == 'active'
+          ) ||
+          isAdmin()
+        );
+
+      allow update: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidUserPlan(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().email == existing().email &&
+        incoming().updatedAt == request.time && (
+          (request.auth.uid == userId &&
+            existing().accountStatus == 'active' &&
+            incoming().accountStatus == 'active' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['plan', 'proExpiresAt', 'priceIdr', 'paymentMethod', 'invoiceRef', 'updatedAt'])
+          ) ||
+          (isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['plan', 'accountStatus', 'proExpiresAt', 'priceIdr', 'paymentMethod', 'invoiceRef', 'updatedAt'])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // Subdomains Collection
+    match /subdomains/{subdomainId} {
+      allow get: if isValidId(subdomainId);
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isSignedIn() &&
+        isValidId(subdomainId) &&
+        isValidSubdomain(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().ownerEmail == request.auth.token.email &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn() &&
+        isValidId(subdomainId) &&
+        isValidSubdomain(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().ownerEmail == existing().ownerEmail &&
+        incoming().subdomain == existing().subdomain &&
+        incoming().rootDomain == existing().rootDomain &&
+        incoming().fullDomain == existing().fullDomain &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          (existing().ownerId == request.auth.uid &&
+            existing().status != 'suspended' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'recordType', 'targetValue', 'ttl', 'proxied', 'cfRecordId',
+              'status', 'securityScore', 'securityVerdict', 'securityReason',
+              'requests24h', 'bandwidthMb24h', 'blockedThreats24h', 'latencyMs', 'updatedAt'
+            ])
+          ) ||
+          (isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'recordType', 'targetValue', 'ttl', 'proxied', 'cfRecordId',
+              'status', 'securityScore', 'securityVerdict', 'securityReason',
+              'requests24h', 'bandwidthMb24h', 'blockedThreats24h', 'latencyMs', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isSignedIn() && isValidId(subdomainId) && (existing().ownerId == request.auth.uid || isAdmin());
+
+      // Subcollection: Additional DNS Records under a Subdomain
+      match /records/{recordId} {
+        allow get: if isSignedIn() && isValidId(subdomainId) && isValidId(recordId) && (
+          existing().ownerId == request.auth.uid ||
+          get(/databases/$(database)/documents/subdomains/$(subdomainId)).data.ownerId == request.auth.uid ||
+          isAdmin()
+        );
+
+        allow list: if isSignedIn() && isValidId(subdomainId) && (
+          existing().ownerId == request.auth.uid || isAdmin()
+        );
+
+        allow create: if isSignedIn() &&
+          isValidId(subdomainId) &&
+          isValidId(recordId) &&
+          isValidDnsRecord(incoming()) &&
+          incoming().subdomainId == subdomainId &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/subdomains/$(subdomainId)) &&
+          get(/databases/$(database)/documents/subdomains/$(subdomainId)).data.ownerId == request.auth.uid;
+
+        allow update: if isSignedIn() &&
+          isValidId(subdomainId) &&
+          isValidId(recordId) &&
+          isValidDnsRecord(incoming()) &&
+          incoming().subdomainId == existing().subdomainId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/subdomains/$(subdomainId)) && (
+            (existing().ownerId == request.auth.uid &&
+              get(/databases/$(database)/documents/subdomains/$(subdomainId)).data.ownerId == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['host', 'type', 'content', 'ttl', 'proxied', 'cfRecordId', 'updatedAt'])
+            ) ||
+            (isAdmin() &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['host', 'type', 'content', 'ttl', 'proxied', 'cfRecordId', 'updatedAt'])
+            )
+          );
+
+        allow delete: if isSignedIn() &&
+          isValidId(subdomainId) &&
+          isValidId(recordId) && (
+            (existing().ownerId == request.auth.uid &&
+              exists(/databases/$(database)/documents/subdomains/$(subdomainId)) &&
+              get(/databases/$(database)/documents/subdomains/$(subdomainId)).data.ownerId == request.auth.uid
+            ) ||
+            isAdmin()
+          );
+      }
+    }
+
+    // Security Scans Collection
+    match /security_scans/{scanId} {
+      allow get: if isSignedIn() && isValidId(scanId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isSignedIn() &&
+        isValidId(scanId) &&
+        isValidSecurityScan(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(scanId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+  }
+}

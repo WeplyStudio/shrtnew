@@ -1,0 +1,6 @@
+{
+  "name": "NusaDomain — Platform Subdomain Gratis & Manajemen DNS",
+  "description": "Platform penyedia subdomain gratis dengan manajemen DNS otomatis shrtdomain, dashboard pantauan trafik real-time, login Google aman, dan pemindai keamanan URL dari phishing & malware.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
