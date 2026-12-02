@@ -10,7 +10,7 @@ import {
   Server,
 } from 'lucide-react';
 import { doc, getDoc } from 'firebase/firestore';
-import { db, apiUrl } from '../firebase';
+import { db, apiUrl, safeJson } from '../firebase';
 import { validateSubdomainName } from '../domainPolicy';
 import { PrimaryRecordType, SubdomainDoc } from '../types';
 
@@ -107,9 +107,14 @@ export const CheckSubdomainPage: React.FC<CheckSubdomainPageProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ subdomain: cleanInput }),
       });
-      const data = await res.json();
+      const { data } = await safeJson<{
+        policyAllowed?: boolean;
+        category?: string;
+        matchedKeyword?: string;
+        reason?: string;
+      }>(res);
 
-      if (!data.policyAllowed) {
+      if (data && data.policyAllowed === false) {
         setCheckResult({
           subdomain: cleanInput,
           fullDomain,
@@ -117,7 +122,7 @@ export const CheckSubdomainPage: React.FC<CheckSubdomainPageProps> = ({
           policyAllowed: false,
           category: data.category,
           matchedKeyword: data.matchedKeyword,
-          reason: data.reason,
+          reason: data.reason || 'Subdomain tidak memenuhi kebijakan platform.',
         });
         setChecking(false);
         return;
@@ -229,7 +234,7 @@ export const CheckSubdomainPage: React.FC<CheckSubdomainPageProps> = ({
     <div className="min-h-[82vh] bg-[#050816] text-[#F4F7FF]">
       {/* Luminous Sapphire Aurora Search Header (matching Landing Page hero) */}
       <section className="aurora-hero-bg border-b border-blue-200/15 py-14 sm:py-20 px-5 sm:px-8 lg:px-14">
-        <div className="max-w-3xl mx-auto text-center space-y-6">
+        <div data-aos="fade-up" className="max-w-3xl mx-auto text-center space-y-6">
           <div className="inline-flex items-center gap-2 text-xs font-mono text-blue-100/85">
             <span>.{rootDomain}</span>
             <span aria-hidden="true">·</span>
@@ -252,6 +257,8 @@ export const CheckSubdomainPage: React.FC<CheckSubdomainPageProps> = ({
 
           {/* Frosted Glass White Search Input matching Landing Page */}
           <form
+            data-aos="fade-up"
+            data-aos-delay="80"
             onSubmit={handleSearchSubmit}
             className="max-w-2xl mx-auto p-2 rounded-2xl frosted-search-frame backdrop-blur-md"
           >
@@ -306,7 +313,10 @@ export const CheckSubdomainPage: React.FC<CheckSubdomainPageProps> = ({
       {/* Result Section — Matching exact Landing Page Cobalt / Periwinkle / Crisp White Card System */}
       <section className="max-w-3xl mx-auto py-10 sm:py-14 px-5 sm:px-8">
         {checkResult ? (
-          <div className="rounded-2xl overflow-hidden shadow-2xl shadow-blue-950/50 border border-blue-200/20">
+          <div
+            data-aos="fade-up"
+            className="rounded-2xl overflow-hidden shadow-2xl shadow-blue-950/50 border border-blue-200/20"
+          >
             {/* Top Showcase Banner — Cobalt for Available, Crisp White for Taken/Blocked */}
             <div
               className={`p-6 sm:p-8 ${
@@ -457,7 +467,7 @@ export const CheckSubdomainPage: React.FC<CheckSubdomainPageProps> = ({
                           </span>
                           <span className="inline-flex items-center gap-1.5 text-[#1D4ED8] font-medium">
                             <Server className="w-3.5 h-3.5" />
-                            <span>DNS Only (Langsung ke Vercel / Hosting)</span>
+                            <span>DNS Only (Langsung ke Server Hosting / VPS)</span>
                           </span>
                         </div>
 
@@ -511,25 +521,37 @@ export const CheckSubdomainPage: React.FC<CheckSubdomainPageProps> = ({
         ) : (
           /* Same 3-surface Landing Page Card Trio when idle */
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <div className="p-6 rounded-2xl cobalt-card-bg border border-blue-300/25 text-white space-y-2.5">
+            <div
+              data-aos="fade-up"
+              data-aos-delay="0"
+              className="p-6 rounded-2xl cobalt-card-bg border border-blue-300/25 text-white space-y-2.5"
+            >
               <div className="font-display text-lg font-semibold">Berbasis Kepemilikan Akun</div>
               <p className="text-xs text-blue-100/85 leading-relaxed">
                 Selama subdomain belum terhubung ke akun mana pun, domain tersebut otomatis
                 berstatus tersedia untuk diklaim.
               </p>
             </div>
-            <div className="p-6 rounded-2xl bg-[#DCE3FF] border border-blue-200 text-[#050816] space-y-2.5">
+            <div
+              data-aos="fade-up"
+              data-aos-delay="80"
+              className="p-6 rounded-2xl bg-[#DCE3FF] border border-blue-200 text-[#050816] space-y-2.5"
+            >
               <div className="font-display text-lg font-semibold">Filter Merek &amp; Anti-Abuse</div>
               <p className="text-xs text-slate-700 leading-relaxed">
                 Menolak nama platform pembayaran, pinjol, bank, perusahaan besar, toko online, serta
                 brand shrt / shrtdomain.
               </p>
             </div>
-            <div className="p-6 rounded-2xl bg-white border border-slate-200 text-[#050816] space-y-2.5">
+            <div
+              data-aos="fade-up"
+              data-aos-delay="160"
+              className="p-6 rounded-2xl bg-white border border-slate-200 text-[#050816] space-y-2.5"
+            >
               <div className="font-display text-lg font-semibold">DNS Only Anti-Bentrok</div>
               <p className="text-xs text-slate-600 leading-relaxed">
-                Record A &amp; CNAME milik Anda langsung diarahkan ke Vercel, Netlify, atau VPS
-                tanpa terhalang halaman parking.
+                Record A &amp; CNAME milik Anda langsung diarahkan ke Cloud Hosting, Netlify, atau
+                VPS tanpa terhalang halaman parking.
               </p>
             </div>
           </div>

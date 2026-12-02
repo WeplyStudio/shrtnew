@@ -122,7 +122,7 @@ const CURATED_SUBDOMAINS: CuratedSubdomain[] = [
     prefix: 'pijar-app',
     category: 'SaaS',
     featured: false,
-    tagline: 'Siap langsung terhubung ke Vercel atau VPS dengan DNS Only.',
+    tagline: 'Siap langsung terhubung ke Cloud Hosting atau VPS dengan DNS Only.',
     tierLabel: 'Gratis (Kuota Starter)',
     surface: 'cobalt',
   },
@@ -145,7 +145,7 @@ const CURATED_SUBDOMAINS: CuratedSubdomain[] = [
 ];
 
 const SUPPORTED_TARGETS = [
-  'Vercel',
+  'Cloud Hosting',
   'Netlify',
   'GitHub Pages',
   'Railway',
@@ -163,8 +163,8 @@ const FAQS = [
     a: 'Apabila suatu subdomain belum terhubung ke akun pengguna mana pun di database kami dan lolos filter kebijakan nama, maka subdomain tersebut berstatus tersedia dan dapat langsung Anda klaim.',
   },
   {
-    q: 'Apakah web saya di Vercel/hosting akan tertimpa halaman parking?',
-    a: 'Tidak. Semua record A dan CNAME milik pengguna otomatis disinkronkan dalam mode DNS Only sehingga trafik langsung masuk ke server Vercel atau VPS Anda tanpa dicegat halaman parking.',
+    q: 'Apakah web saya di hosting akan tertimpa halaman parking?',
+    a: 'Tidak. Semua record A dan CNAME milik pengguna otomatis disinkronkan dalam mode DNS Only sehingga trafik langsung masuk ke server hosting atau VPS Anda tanpa dicegat halaman parking.',
   },
   {
     q: 'Nama subdomain apa saja yang dilarang di shrtdomain?',
@@ -172,7 +172,7 @@ const FAQS = [
   },
   {
     q: 'Berapa kuota subdomain gratis dan bagaimana cara kerja TXT 64 jam?',
-    a: 'Setiap akun Google mendapatkan 1 subdomain gratis selamanya, atau Rp 10.000/bulan untuk Pro Unlimited. Record TXT verifikasi seperti _vercel disimpan persis sesuai host dan dibersihkan otomatis setelah 64 jam.',
+    a: 'Setiap akun Google mendapatkan 1 subdomain gratis selamanya, atau Rp 10.000/bulan untuk Pro Unlimited. Record TXT verifikasi seperti _verify disimpan persis sesuai host dan dibersihkan otomatis setelah 64 jam.',
   },
   {
     q: 'Apa yang terjadi apabila subdomain saya ditangguhkan (suspended)?',
@@ -332,6 +332,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
       <section className="relative overflow-hidden aurora-hero-bg border-b border-blue-200/15 pt-14 sm:pt-20 lg:pt-24">
         <div className="max-w-[1200px] mx-auto px-5 sm:px-8 lg:px-14 text-center">
           <h1
+            data-aos="fade-up"
             className="font-display text-4xl sm:text-6xl lg:text-[66px] leading-[1.04] font-semibold text-white max-w-3xl mx-auto"
             style={{ textWrap: 'balance' }}
           >
@@ -339,14 +340,20 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             <span className="text-sky-300">subdomain terbaik.</span>
           </h1>
 
-          <p className="mt-5 text-sm sm:text-base text-blue-100/85 max-w-xl mx-auto leading-relaxed">
+          <p
+            data-aos="fade-up"
+            data-aos-delay="80"
+            className="mt-5 text-sm sm:text-base text-blue-100/85 max-w-xl mx-auto leading-relaxed"
+          >
             Cari nama <span className="font-mono text-white">.{rootDomain}</span> yang belum
-            terhubung ke akun mana pun, klaim gratis, dan hubungkan langsung ke Vercel atau VPS
-            Anda dalam hitungan detik.
+            terhubung ke akun mana pun, klaim gratis, dan hubungkan langsung ke Cloud Hosting atau
+            VPS Anda dalam hitungan detik.
           </p>
 
           {/* Frosted Glass White Search Bar matching reference */}
           <form
+            data-aos="fade-up"
+            data-aos-delay="140"
             onSubmit={handleHeroSubmit}
             className="mt-8 max-w-2xl mx-auto p-2 rounded-2xl frosted-search-frame backdrop-blur-md"
           >
@@ -375,7 +382,11 @@ export const LandingPage: React.FC<LandingPageProps> = ({
           </form>
 
           {/* Popular Category Quick Filter Row */}
-          <div className="mt-5 flex flex-wrap items-center justify-center gap-2 text-xs">
+          <div
+            data-aos="fade-up"
+            data-aos-delay="200"
+            className="mt-5 flex flex-wrap items-center justify-center gap-2 text-xs"
+          >
             <span className="font-mono text-[11px] uppercase tracking-wider text-blue-100/75 mr-1">
               Populer
             </span>
@@ -397,16 +408,20 @@ export const LandingPage: React.FC<LandingPageProps> = ({
         </div>
 
         {/* SVG Dotted Wireframe Globe rising cleanly at bottom center */}
-        <DottedWireframeGlobe />
+        <div data-aos="zoom-in" data-aos-delay="180">
+          <DottedWireframeGlobe />
+        </div>
       </section>
 
       {/* SECTION 2: SUPPORTED HOSTING ECOSYSTEM GRID (2x5 hairline cells) */}
       <section className="bg-[#050816] border-b border-blue-300/12">
         <div className="max-w-[1400px] mx-auto px-5 sm:px-8 lg:px-14">
           <div className="grid grid-cols-2 sm:grid-cols-5 border-l border-blue-300/12">
-            {SUPPORTED_TARGETS.map((target) => (
+            {SUPPORTED_TARGETS.map((target, idx) => (
               <div
                 key={target}
+                data-aos="fade-up"
+                data-aos-delay={(idx % 5) * 50}
                 className="group relative h-20 sm:h-24 px-5 flex items-center justify-center border-r border-b border-blue-300/12 text-slate-300/80 hover:text-white hover:bg-blue-500/[0.06] transition-colors"
               >
                 <span className="font-display text-sm sm:text-base font-semibold tracking-tight">
@@ -422,7 +437,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
       {/* SECTION 3: CURATED SUBDOMAIN DISCOVERY SHOWCASE (Mixed Cobalt / Periwinkle / White Cards) */}
       <section id="showcase-domains" className="py-20 sm:py-24 px-5 sm:px-8 lg:px-14 border-b border-blue-300/12">
         <div className="max-w-[1280px] mx-auto space-y-10">
-          <div className="text-center max-w-2xl mx-auto space-y-3">
+          <div data-aos="fade-up" className="text-center max-w-2xl mx-auto space-y-3">
             <h2
               className="font-display text-3xl sm:text-5xl font-semibold text-white leading-[1.08]"
               style={{ textWrap: 'balance' }}
@@ -436,7 +451,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
           </div>
 
           {/* Interactive Category Tabs */}
-          <div className="flex flex-wrap items-center justify-center gap-2">
+          <div data-aos="fade-up" data-aos-delay="60" className="flex flex-wrap items-center justify-center gap-2">
             {SHOWCASE_CATEGORIES.map((cat) => {
               const active = activeCategory === cat;
               return (
@@ -458,12 +473,14 @@ export const LandingPage: React.FC<LandingPageProps> = ({
 
           {/* High-Contrast Mixed Surface Cards Grid */}
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-            {visibleShowcase.map((item) => {
+            {visibleShowcase.map((item, idx) => {
               const isCobalt = item.surface === 'cobalt';
               const isPeriwinkle = item.surface === 'periwinkle';
               return (
                 <div
                   key={item.prefix}
+                  data-aos="fade-up"
+                  data-aos-delay={(idx % 3) * 70}
                   className={`rounded-2xl p-6 flex flex-col justify-between min-h-[250px] transition-transform duration-150 hover:-translate-y-0.5 ${
                     isCobalt
                       ? 'cobalt-card-bg text-white border border-blue-300/25 shadow-lg shadow-blue-950/40'
@@ -569,7 +586,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
       {/* SECTION 4: 6-BLOCK ASYMMETRIC MIXED-SURFACE BENTO GRID ("A smarter way...") */}
       <section className="py-20 sm:py-24 px-5 sm:px-8 lg:px-14 border-b border-blue-300/12">
         <div className="max-w-[1280px] mx-auto space-y-12">
-          <div className="text-center max-w-2xl mx-auto space-y-3">
+          <div data-aos="fade-up" className="text-center max-w-2xl mx-auto space-y-3">
             <h2
               className="font-display text-3xl sm:text-5xl font-semibold text-white leading-[1.08]"
               style={{ textWrap: 'balance' }}
@@ -584,7 +601,11 @@ export const LandingPage: React.FC<LandingPageProps> = ({
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
             {/* Large Featured Cobalt Block (Left, 5 cols, spans 2 rows on desktop) */}
-            <div className="lg:col-span-5 lg:row-span-2 rounded-2xl cobalt-card-bg border border-blue-300/25 p-7 sm:p-8 flex flex-col justify-between space-y-8 text-white">
+            <div
+              data-aos="fade-up"
+              data-aos-delay="40"
+              className="lg:col-span-5 lg:row-span-2 rounded-2xl cobalt-card-bg border border-blue-300/25 p-7 sm:p-8 flex flex-col justify-between space-y-8 text-white"
+            >
               <div className="space-y-3">
                 <h3 className="font-display text-2xl sm:text-3xl font-semibold leading-tight">
                   Validasi nama &amp; proteksi merek otomatis
@@ -620,7 +641,11 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             </div>
 
             {/* Crisp White Card (Top Middle, 4 cols) */}
-            <div className="lg:col-span-4 rounded-2xl bg-white text-[#050816] p-7 flex flex-col justify-between space-y-6">
+            <div
+              data-aos="fade-up"
+              data-aos-delay="100"
+              className="lg:col-span-4 rounded-2xl bg-white text-[#050816] p-7 flex flex-col justify-between space-y-6"
+            >
               <div className="space-y-2.5">
                 <h3 className="font-display text-xl sm:text-2xl font-semibold">
                   Harga transparan
@@ -637,11 +662,15 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             </div>
 
             {/* Midnight Navy Card (Top Right, 3 cols) */}
-            <div className="lg:col-span-3 rounded-2xl bg-[#0B1024] border border-blue-300/15 p-7 flex flex-col justify-between space-y-6">
+            <div
+              data-aos="fade-up"
+              data-aos-delay="160"
+              className="lg:col-span-3 rounded-2xl bg-[#0B1024] border border-blue-300/15 p-7 flex flex-col justify-between space-y-6"
+            >
               <div className="space-y-2.5">
                 <h3 className="font-display text-xl font-semibold text-white">Token API Aman</h3>
                 <p className="text-xs sm:text-sm text-slate-400 leading-relaxed">
-                  Setiap perubahan DNS wajib disertai sesi Google &amp; Personal Security Token.
+                  Otomatis aktif saat login Google dengan validasi kuota &amp; proteksi anti-abuse.
                 </p>
               </div>
               <div className="px-3 py-2 rounded-lg bg-[#050816] border border-blue-300/15 font-mono text-[11px] text-sky-300 truncate">
@@ -651,14 +680,18 @@ export const LandingPage: React.FC<LandingPageProps> = ({
 
             {/* Bottom Row under right 7 cols: 3 balanced Midnight Navy cards */}
             <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-3 gap-5">
-              <div className="rounded-2xl bg-[#0B1024] border border-blue-300/15 p-6 flex flex-col justify-between space-y-5">
+              <div
+                data-aos="fade-up"
+                data-aos-delay="100"
+                className="rounded-2xl bg-[#0B1024] border border-blue-300/15 p-6 flex flex-col justify-between space-y-5"
+              >
                 <div className="space-y-2">
                   <h3 className="font-display text-lg font-semibold text-white">
-                    DNS Only Vercel
+                    DNS Only Hosting
                   </h3>
                   <p className="text-xs text-slate-400 leading-relaxed">
-                    Record A &amp; CNAME milik Anda langsung menembus ke Vercel/VPS tanpa dicegat
-                    halaman parking.
+                    Record A &amp; CNAME milik Anda langsung menembus ke server hosting/VPS tanpa
+                    dicegat halaman parking.
                   </p>
                 </div>
                 <div className="font-mono text-[11px] text-emerald-400">
@@ -666,20 +699,28 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 </div>
               </div>
 
-              <div className="rounded-2xl bg-[#0B1024] border border-blue-300/15 p-6 flex flex-col justify-between space-y-5">
+              <div
+                data-aos="fade-up"
+                data-aos-delay="160"
+                className="rounded-2xl bg-[#0B1024] border border-blue-300/15 p-6 flex flex-col justify-between space-y-5"
+              >
                 <div className="space-y-2">
                   <h3 className="font-display text-lg font-semibold text-white">
                     TXT Auto 64 Jam
                   </h3>
                   <p className="text-xs text-slate-400 leading-relaxed">
-                    Record verifikasi seperti <span className="font-mono text-white">_vercel</span>{' '}
+                    Record verifikasi seperti <span className="font-mono text-white">_verify</span>{' '}
                     disimpan persis tanpa imbuhan domain &amp; dibersihkan otomatis.
                   </p>
                 </div>
                 <div className="font-mono text-[11px] text-amber-300">Auto-cleanup 64 Jam</div>
               </div>
 
-              <div className="rounded-2xl bg-[#0B1024] border border-blue-300/15 p-6 flex flex-col justify-between space-y-5">
+              <div
+                data-aos="fade-up"
+                data-aos-delay="220"
+                className="rounded-2xl bg-[#0B1024] border border-blue-300/15 p-6 flex flex-col justify-between space-y-5"
+              >
                 <div className="space-y-2">
                   <h3 className="font-display text-lg font-semibold text-white">
                     Cek Berbasis Akun
@@ -699,7 +740,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
       {/* SECTION 5: PRICING & COMPARISON MATRIX */}
       <section className="py-20 sm:py-24 px-5 sm:px-8 lg:px-14 border-b border-blue-300/12">
         <div className="max-w-[1280px] mx-auto grid grid-cols-1 lg:grid-cols-12 gap-12 items-start">
-          <div className="lg:col-span-5 space-y-6">
+          <div data-aos="fade-up" className="lg:col-span-5 space-y-6">
             <div className="space-y-3">
               <div className="text-xs font-mono text-sky-400">Kuota &amp; Paket</div>
               <h2
@@ -761,7 +802,11 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             </div>
           </div>
 
-          <div className="lg:col-span-7 rounded-2xl bg-[#0B1024] border border-blue-300/15 overflow-hidden">
+          <div
+            data-aos="fade-up"
+            data-aos-delay="100"
+            className="lg:col-span-7 rounded-2xl bg-[#0B1024] border border-blue-300/15 overflow-hidden"
+          >
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs sm:text-sm">
                 <thead>
@@ -786,7 +831,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                     </td>
                   </tr>
                   <tr>
-                    <td className="py-3.5 px-5">DNS Only Anti-Bentrok Hosting / Vercel</td>
+                    <td className="py-3.5 px-5">DNS Only Anti-Bentrok Hosting &amp; VPS</td>
                     <td className="py-3.5 px-4 text-center">
                       <Check className="w-4 h-4 mx-auto text-emerald-400" />
                     </td>
@@ -863,7 +908,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
       {/* SECTION 6: FAQ ACCORDION */}
       <section className="py-20 sm:py-24 px-5 sm:px-8 lg:px-14 border-b border-blue-300/12">
         <div className="max-w-[1280px] mx-auto grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-14">
-          <div className="lg:col-span-4 space-y-2.5">
+          <div data-aos="fade-up" className="lg:col-span-4 space-y-2.5">
             <div className="text-xs font-mono text-sky-400">Pertanyaan Umum</div>
             <h2
               className="font-display text-3xl sm:text-4xl font-semibold text-white leading-tight"
@@ -877,7 +922,11 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             </p>
           </div>
 
-          <div className="lg:col-span-8 divide-y divide-blue-300/12 border-t border-b border-blue-300/12">
+          <div
+            data-aos="fade-up"
+            data-aos-delay="80"
+            className="lg:col-span-8 divide-y divide-blue-300/12 border-t border-b border-blue-300/12"
+          >
             {FAQS.map((item, idx) => {
               const isOpen = openFaqIndex === idx;
               return (
@@ -906,7 +955,10 @@ export const LandingPage: React.FC<LandingPageProps> = ({
 
       {/* SECTION 7: CLOSING CTA BANNER */}
       <section className="py-20 sm:py-24 px-5 sm:px-8 lg:px-14 bg-[#070B1E]">
-        <div className="max-w-[1280px] mx-auto rounded-3xl cobalt-card-bg border border-blue-300/25 p-8 sm:p-12 flex flex-col md:flex-row md:items-center justify-between gap-8">
+        <div
+          data-aos="fade-up"
+          className="max-w-[1280px] mx-auto rounded-3xl cobalt-card-bg border border-blue-300/25 p-8 sm:p-12 flex flex-col md:flex-row md:items-center justify-between gap-8"
+        >
           <div className="space-y-2.5 max-w-xl">
             <div className="text-xs font-mono text-sky-200">Siap dalam 10 detik</div>
             <h2

@@ -11,7 +11,7 @@ import {
   orderBy,
 } from 'firebase/firestore';
 import { Plus, Trash2, X, Server, KeyRound } from 'lucide-react';
-import { auth, db, handleFirestoreError, OperationType, apiUrl } from '../firebase';
+import { auth, db, handleFirestoreError, OperationType, apiUrl, safeJson } from '../firebase';
 import { DnsRecordDoc, DnsRecordType, SubdomainDoc } from '../types';
 
 interface DnsRecordsModalProps {
@@ -191,13 +191,15 @@ export const DnsRecordsModal: React.FC<DnsRecordsModalProps> = ({
               : 'Domain verification record',
         }),
       });
-      const dnsData = (await dnsRes.json()) as {
+      const { data: dnsData, isJson } = await safeJson<{
         cfRecordId?: string;
         result?: { id?: string };
         error?: string;
-      };
-      if (!dnsRes.ok) {
-        throw new Error(dnsData.error || 'Gagal menyinkronkan record ke shrtdomain DNS Engine.');
+      }>(dnsRes);
+      if (!dnsRes.ok || !isJson || !dnsData) {
+        throw new Error(
+          dnsData?.error || 'Gagal menyinkronkan record ke shrtdomain DNS Engine.'
+        );
       }
 
       const resolvedRecordId = dnsData.result?.id || dnsData.cfRecordId || `shrt_rec_${recordId}`;
@@ -347,7 +349,7 @@ export const DnsRecordsModal: React.FC<DnsRecordsModalProps> = ({
                   type="text"
                   value={primaryTarget}
                   onChange={(e) => setPrimaryTarget(e.target.value)}
-                  placeholder="76.76.21.21 atau cname.vercel-dns.com"
+                  placeholder="76.76.21.21 atau cname.hosting-anda.com"
                   className="w-full px-3 py-2.5 text-xs font-mono bg-[#F4F6FB] border border-slate-200 rounded-lg text-[#050816] placeholder:text-slate-400 focus:border-[#2563EB] focus:bg-white focus:outline-none"
                 />
               </div>
@@ -376,7 +378,7 @@ export const DnsRecordsModal: React.FC<DnsRecordsModalProps> = ({
             <p className="text-[11px] text-slate-500">
               Record utama otomatis disinkronkan dalam mode{' '}
               <strong className="text-[#2563EB]">DNS Only</strong> agar trafik langsung masuk ke
-              Vercel/hosting Anda tanpa dicegat halaman parking.
+              server hosting atau VPS Anda tanpa dicegat halaman parking.
             </p>
           </form>
 
@@ -384,11 +386,11 @@ export const DnsRecordsModal: React.FC<DnsRecordsModalProps> = ({
           <form onSubmit={handleAddRecord} className="space-y-3.5">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
               <div className="text-xs font-semibold text-[#050816]">
-                Tambah Sub-Record / TXT Verifikasi (Contoh: _vercel, www, api)
+                Tambah Sub-Record / TXT Verifikasi (Contoh: _verify, www, api)
               </div>
               {type === 'TXT' && (
                 <div className="text-xs font-mono text-amber-700 font-medium">
-                  Host TXT disimpan persis (misal _vercel) · Auto-hapus 64 jam
+                  Host TXT disimpan persis (misal _verify) · Auto-hapus 64 jam
                 </div>
               )}
             </div>
@@ -401,7 +403,7 @@ export const DnsRecordsModal: React.FC<DnsRecordsModalProps> = ({
                     const nextType = e.target.value as DnsRecordType;
                     setType(nextType);
                     if (nextType === 'TXT') {
-                      if (host === 'www' || !host) setHost('_vercel');
+                      if (host === 'www' || !host) setHost('_verify');
                       if (content === subdomain.fullDomain) setContent('');
                     }
                   }}
@@ -422,7 +424,7 @@ export const DnsRecordsModal: React.FC<DnsRecordsModalProps> = ({
                   type="text"
                   value={host}
                   onChange={(e) => setHost(e.target.value)}
-                  placeholder={type === 'TXT' ? '_vercel' : 'www atau api'}
+                  placeholder={type === 'TXT' ? '_verify' : 'www atau api'}
                   className="w-full px-3 py-2.5 text-xs font-mono bg-[#F4F6FB] border border-slate-200 rounded-lg text-[#050816] placeholder:text-slate-400 focus:border-[#2563EB] focus:bg-white focus:outline-none"
                 />
               </div>
@@ -434,7 +436,7 @@ export const DnsRecordsModal: React.FC<DnsRecordsModalProps> = ({
                   type="text"
                   value={content}
                   onChange={(e) => setContent(e.target.value)}
-                  placeholder={type === 'TXT' ? 'vc-domain-verify=...' : 'IP atau domain tujuan'}
+                  placeholder={type === 'TXT' ? 'kode-verifikasi-hosting=...' : 'IP atau domain tujuan'}
                   className="w-full px-3 py-2.5 text-xs font-mono bg-[#F4F6FB] border border-slate-200 rounded-lg text-[#050816] placeholder:text-slate-400 focus:border-[#2563EB] focus:bg-white focus:outline-none"
                 />
               </div>
@@ -506,7 +508,7 @@ export const DnsRecordsModal: React.FC<DnsRecordsModalProps> = ({
                     <tr>
                       <td colSpan={6} className="py-6 text-center text-slate-500">
                         Belum ada sub-record tambahan. Gunakan formulir di atas untuk menambahkan
-                        TXT (_vercel), CNAME, atau A record.
+                        TXT (_verify), CNAME, atau A record.
                       </td>
                     </tr>
                   ) : (

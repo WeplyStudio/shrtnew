@@ -323,6 +323,102 @@
         "invoiceRef",
         "updatedAt"
       ]
+    },
+    "UserApiToken": {
+      "title": "UserApiToken",
+      "description": "Personal API Security Token automatically generated upon Google login and verified server-side against user plan and subdomain quota.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the token owner.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "description": "Verified email address of the token owner.",
+          "maxLength": 254
+        },
+        "token": {
+          "type": "string",
+          "description": "Personal API Security Token string (shrt_live_...).",
+          "minLength": 20,
+          "maxLength": 128,
+          "pattern": "^shrt_live_[a-f0-9]{12}_[a-f0-9]{24}$"
+        },
+        "status": {
+          "type": "string",
+          "description": "Active or revoked status of the token.",
+          "enum": ["active", "revoked"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of initial token creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest token rotation."
+        }
+      },
+      "required": [
+        "ownerId",
+        "email",
+        "token",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminDnsConfig": {
+      "title": "AdminDnsConfig",
+      "description": "Administrator-only DNS Engine credentials (API Token and Zone ID) persisted securely in Firestore.",
+      "type": "object",
+      "properties": {
+        "apiToken": {
+          "type": "string",
+          "description": "Authoritative DNS Engine API Token.",
+          "minLength": 10,
+          "maxLength": 256
+        },
+        "zoneId": {
+          "type": "string",
+          "description": "Authoritative DNS Zone ID.",
+          "minLength": 10,
+          "maxLength": 128
+        },
+        "rootDomain": {
+          "type": "string",
+          "description": "Root DNS zone domain (e.g. shrt.ai.id).",
+          "minLength": 3,
+          "maxLength": 100
+        },
+        "authEmail": {
+          "type": "string",
+          "description": "Administrator email associated with the DNS configuration.",
+          "maxLength": 254
+        },
+        "updatedBy": {
+          "type": "string",
+          "description": "Administrator email who last saved the DNS configuration.",
+          "maxLength": 254
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "apiToken",
+        "zoneId",
+        "rootDomain",
+        "authEmail",
+        "updatedBy",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -341,6 +437,14 @@
     "/user_plans/{userId}": {
       "schema": { "$ref": "#/entities/UserPlan" },
       "description": "User subscription plan, Pro expiration, and account suspension state."
+    },
+    "/user_api_tokens/{userId}": {
+      "schema": { "$ref": "#/entities/UserApiToken" },
+      "description": "User Personal API Security Token generated on login for quota-checked API access."
+    },
+    "/admin_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/AdminDnsConfig" },
+      "description": "Administrator-only DNS Engine credentials stored in Firestore."
     }
   }
 }

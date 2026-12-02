@@ -124,10 +124,102 @@ service cloud.firestore {
       data.updatedAt is timestamp;
     }
 
+    function isValidUserApiToken(data) {
+      return data.keys().hasAll([
+        'ownerId', 'email', 'token', 'status', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'ownerId', 'email', 'token', 'status', 'createdAt', 'updatedAt'
+      ]) &&
+      data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+      data.token is string && data.token.size() >= 20 && data.token.size() <= 128 && data.token.matches('^shrt_live_[a-f0-9]{12}_[a-f0-9]{24}$') &&
+      data.status is string && data.status in ['active', 'revoked'] &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidAdminDnsConfig(data) {
+      return data.keys().hasAll([
+        'apiToken', 'zoneId', 'rootDomain', 'authEmail', 'updatedBy', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'apiToken', 'zoneId', 'rootDomain', 'authEmail', 'updatedBy', 'updatedAt'
+      ]) &&
+      data.apiToken is string && data.apiToken.size() >= 10 && data.apiToken.size() <= 256 &&
+      data.zoneId is string && data.zoneId.size() >= 10 && data.zoneId.size() <= 128 &&
+      data.rootDomain is string && data.rootDomain.size() >= 3 && data.rootDomain.size() <= 100 &&
+      data.authEmail is string && data.authEmail.size() >= 3 && data.authEmail.size() <= 254 &&
+      data.updatedBy is string && data.updatedBy.size() >= 3 && data.updatedBy.size() <= 254 &&
+      data.updatedAt is timestamp;
+    }
+
     // Admins Collection
     match /admins/{adminId} {
       allow get: if isSignedIn() && isValidId(adminId) && (request.auth.uid == adminId || isAdmin());
       allow list, create, update, delete: if false;
+    }
+
+    // Admin Settings Collection (Strictly Admin-Only DNS Engine Credentials)
+    match /admin_settings/{settingId} {
+      allow get: if isSignedIn() && isValidId(settingId) && isAdmin();
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+        isValidId(settingId) &&
+        isValidAdminDnsConfig(incoming()) &&
+        incoming().updatedAt == request.time &&
+        incoming().updatedBy == request.auth.token.email &&
+        isAdmin();
+
+      allow update: if isSignedIn() &&
+        isValidId(settingId) &&
+        isValidAdminDnsConfig(incoming()) &&
+        incoming().updatedAt == request.time &&
+        incoming().updatedBy == request.auth.token.email &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'apiToken', 'zoneId', 'rootDomain', 'authEmail', 'updatedBy', 'updatedAt'
+        ]) &&
+        isAdmin();
+
+      allow delete: if false;
+    }
+
+    // User API Security Tokens Collection (Auto-generated on Google login, owner-isolated)
+    match /user_api_tokens/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidUserApiToken(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          (request.auth.uid == userId &&
+            incoming().ownerId == request.auth.uid &&
+            incoming().email == request.auth.token.email &&
+            incoming().status == 'active'
+          ) ||
+          isAdmin()
+        );
+
+      allow update: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidUserApiToken(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          (request.auth.uid == userId &&
+            incoming().status == 'active' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['token', 'status', 'updatedAt'])
+          ) ||
+          (isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['token', 'status', 'updatedAt'])
+          )
+        );
+
+      allow delete: if false;
     }
 
     // User Plans Collection (1 Free Subdomain vs Rp 10.000/month Unlimited + Account Status)
@@ -142,6 +234,8 @@ service cloud.firestore {
           (request.auth.uid == userId &&
             incoming().ownerId == request.auth.uid &&
             incoming().email == request.auth.token.email &&
+            incoming().plan == 'free' &&
+            incoming().priceIdr == 0 &&
             incoming().accountStatus == 'active'
           ) ||
           isAdmin()

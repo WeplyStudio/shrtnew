@@ -106,3 +106,28 @@ export function apiUrl(path: string): string {
   return path;
 }
 
+export async function safeJson<T = Record<string, unknown>>(
+  res: Response
+): Promise<{ data: T | null; rawText: string; isJson: boolean }> {
+  const rawText = await res.text();
+  if (!rawText || !rawText.trim()) {
+    return { data: null, rawText: '', isJson: false };
+  }
+  const trimmed = rawText.trim();
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) {
+    return { data: null, rawText: trimmed, isJson: false };
+  }
+  try {
+    return { data: JSON.parse(trimmed) as T, rawText: trimmed, isJson: true };
+  } catch {
+    return { data: null, rawText: trimmed, isJson: false };
+  }
+}
+
+export function generateClientSecurityToken(): string {
+  const bytes = new Uint8Array(18);
+  window.crypto.getRandomValues(bytes);
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `shrt_live_${hex.slice(0, 12)}_${hex.slice(12, 36)}`;
+}
+

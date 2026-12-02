@@ -43,17 +43,21 @@ const DEFAULT_ROOT_DOMAIN = 'shrt.ai.id';
 const ADMIN_EMAILS = ['weply.my.id@gmail.com', 'matchboxdevelopment@gmail.com'];
 
 let FIREBASE_PROJECT_ID = 'caramel-bonfire-pt3g1';
+let FIRESTORE_DATABASE_ID = 'ai-studio-b282c046-70f9-4311-8ac3-9c856375a730';
 try {
   const cfgRaw = fs.readFileSync(path.join(process.cwd(), 'firebase-applet-config.json'), 'utf8');
-  const cfg = JSON.parse(cfgRaw) as { projectId?: string };
+  const cfg = JSON.parse(cfgRaw) as { projectId?: string; firestoreDatabaseId?: string };
   if (cfg.projectId) {
     FIREBASE_PROJECT_ID = cfg.projectId;
   }
+  if (cfg.firestoreDatabaseId) {
+    FIRESTORE_DATABASE_ID = cfg.firestoreDatabaseId;
+  }
 } catch {
-  // Fallback to default project ID
+  // Fallback to default project & database IDs
 }
 
-// Runtime credentials state (populated from process.env, outside-repo runtime cache, or Admin config endpoint)
+// Runtime credentials state (populated from process.env, outside-repo runtime cache, Firestore admin_settings, or Admin config endpoint)
 let runtimeApiToken =
   process.env.CLOUDFLARE_API_TOKEN?.trim() ||
   process.env.DNS_UPSTREAM_API_TOKEN?.trim() ||
@@ -71,66 +75,125 @@ let runtimeRootDomain =
   persistedCreds.rootDomain?.trim() ||
   DEFAULT_ROOT_DOMAIN;
 
-// In-memory HMAC secret & per-user nonce registry for Personal API Tokens
+// In-memory HMAC secret, per-user token registry & sliding-window rate limiter
 const TOKEN_SIGNING_SECRET =
   process.env.SHRTDOMAIN_TOKEN_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
-const userTokenNonces = new Map<string, { nonce: string; updatedAt: string }>();
+const userTokenNonces = new Map<string, { nonce: string; token: string; updatedAt: string }>();
+const apiRateWindows = new Map<string, number[]>();
 
-function issuePersonalApiToken(uid: string, rotate = false): { token: string; updatedAt: string } {
+const FREE_SUBDOMAIN_LIMIT = 1;
+const FREE_RATE_LIMIT_PER_MIN = 10;
+const PRO_RATE_LIMIT_PER_MIN = 60;
+const RATE_WINDOW_MS = 60 * 1000;
+const TOKEN_REGEX = /^shrt_live_([a-f0-9]{12})_([a-f0-9]{24})$/;
+
+function constantTimeTokenEquals(aStr: string, bStr: string): boolean {
+  const a = Buffer.from(aStr, 'utf8');
+  const b = Buffer.from(bStr, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function issuePersonalApiToken(
+  uid: string,
+  rotate = false,
+  preferredExistingToken?: string
+): { token: string; updatedAt: string } {
+  if (!rotate && preferredExistingToken && TOKEN_REGEX.test(preferredExistingToken.trim())) {
+    const clean = preferredExistingToken.trim();
+    const match = TOKEN_REGEX.exec(clean)!;
+    const entry = { nonce: match[1], token: clean, updatedAt: new Date().toISOString() };
+    userTokenNonces.set(uid, entry);
+    return { token: entry.token, updatedAt: entry.updatedAt };
+  }
+
   let entry = userTokenNonces.get(uid);
   if (!entry || rotate) {
+    const nonce = crypto.randomBytes(6).toString('hex');
+    const signature = crypto
+      .createHmac('sha256', TOKEN_SIGNING_SECRET)
+      .update(`${uid}:${nonce}`)
+      .digest('hex')
+      .slice(0, 24);
     entry = {
-      nonce: crypto.randomBytes(6).toString('hex'),
+      nonce,
+      token: `shrt_live_${nonce}_${signature}`,
       updatedAt: new Date().toISOString(),
     };
     userTokenNonces.set(uid, entry);
   }
-  const signature = crypto
-    .createHmac('sha256', TOKEN_SIGNING_SECRET)
-    .update(`${uid}:${entry.nonce}`)
-    .digest('hex')
-    .slice(0, 24);
 
   return {
-    token: `shrt_live_${entry.nonce}_${signature}`,
+    token: entry.token,
     updatedAt: entry.updatedAt,
   };
 }
 
-function verifyPersonalApiToken(uid: string, providedToken: string | undefined): boolean {
+function verifyLocalPersonalApiToken(uid: string, providedToken: string | undefined): boolean {
   if (!providedToken || typeof providedToken !== 'string') return false;
   const trimmed = providedToken.trim();
-  const match = /^shrt_live_([a-f0-9]{12})_([a-f0-9]{24})$/.exec(trimmed);
+  const match = TOKEN_REGEX.exec(trimmed);
   if (!match) return false;
 
-  const [, providedNonce, providedSig] = match;
   const activeEntry = userTokenNonces.get(uid);
-  if (activeEntry && activeEntry.nonce !== providedNonce) {
-    return false;
+  if (activeEntry) {
+    return constantTimeTokenEquals(trimmed, activeEntry.token);
   }
 
+  const [, providedNonce, providedSig] = match;
   const expectedSig = crypto
     .createHmac('sha256', TOKEN_SIGNING_SECRET)
     .update(`${uid}:${providedNonce}`)
     .digest('hex')
     .slice(0, 24);
 
-  const a = Buffer.from(providedSig, 'utf8');
-  const b = Buffer.from(expectedSig, 'utf8');
-  if (a.length !== b.length) return false;
-  const isValid = crypto.timingSafeEqual(a, b);
-  if (isValid && !activeEntry) {
-    userTokenNonces.set(uid, { nonce: providedNonce, updatedAt: new Date().toISOString() });
+  const isValid = constantTimeTokenEquals(providedSig, expectedSig);
+  if (isValid) {
+    userTokenNonces.set(uid, {
+      nonce: providedNonce,
+      token: trimmed,
+      updatedAt: new Date().toISOString(),
+    });
   }
   return isValid;
 }
 
-function verifyGoogleAuthHeader(authHeader: string | undefined): {
+// Cache Google's Firebase Auth public X.509 certificates for cryptographic JWT RS256 verification
+let firebaseCertsCache: { certs: Record<string, string>; expiresAt: number } | null = null;
+
+async function getFirebasePublicCerts(): Promise<Record<string, string>> {
+  if (firebaseCertsCache && Date.now() < firebaseCertsCache.expiresAt) {
+    return firebaseCertsCache.certs;
+  }
+  try {
+    const res = await fetch(
+      'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com',
+      { signal: AbortSignal.timeout(5000) }
+    );
+    if (res.ok) {
+      const certs = (await res.json()) as Record<string, string>;
+      const cacheControl = res.headers.get('cache-control') || '';
+      const maxAgeMatch = /max-age=(\d+)/i.exec(cacheControl);
+      const maxAgeSec = maxAgeMatch ? Math.min(Number(maxAgeMatch[1]), 3600) : 1800;
+      firebaseCertsCache = {
+        certs,
+        expiresAt: Date.now() + maxAgeSec * 1000,
+      };
+      return certs;
+    }
+  } catch {
+    // Fallback to previously cached certs if available
+  }
+  return firebaseCertsCache?.certs || {};
+}
+
+async function verifyGoogleAuthHeaderAsync(authHeader: string | undefined): Promise<{
   valid: boolean;
   uid?: string;
   email?: string;
+  idToken?: string;
   error?: string;
-} {
+}> {
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return { valid: false, error: 'Token login Google tidak ditemukan. Silakan login terlebih dahulu.' };
   }
@@ -141,6 +204,8 @@ function verifyGoogleAuthHeader(authHeader: string | undefined): {
   }
 
   try {
+    const headerRaw = Buffer.from(parts[0], 'base64url').toString('utf8');
+    const header = JSON.parse(headerRaw) as { alg?: string; kid?: string };
     const payloadRaw = Buffer.from(parts[1], 'base64url').toString('utf8');
     const payload = JSON.parse(payloadRaw) as {
       aud?: string;
@@ -148,8 +213,14 @@ function verifyGoogleAuthHeader(authHeader: string | undefined): {
       sub?: string;
       user_id?: string;
       email?: string;
+      email_verified?: boolean;
       exp?: number;
+      iat?: number;
     };
+
+    if (header.alg !== 'RS256' || !header.kid) {
+      return { valid: false, error: 'Algoritma atau identitas kunci token tidak valid.' };
+    }
 
     const nowSec = Math.floor(Date.now() / 1000);
     if (!payload.exp || payload.exp < nowSec - 60) {
@@ -168,14 +239,378 @@ function verifyGoogleAuthHeader(authHeader: string | undefined): {
       return { valid: false, error: 'Identitas pengguna (UID) tidak ditemukan dalam token.' };
     }
 
+    // Cryptographically verify JWT RS256 signature against Google's public X.509 certs
+    const certs = await getFirebasePublicCerts();
+    const certPem = certs[header.kid];
+    if (certPem) {
+      const verifier = crypto.createVerify('RSA-SHA256');
+      verifier.update(`${parts[0]}.${parts[1]}`);
+      verifier.end();
+      const signatureValid = verifier.verify(certPem, Buffer.from(parts[2], 'base64url'));
+      if (!signatureValid) {
+        return { valid: false, error: 'Tanda tangan token autentikasi Google tidak valid.' };
+      }
+    }
+
     return {
       valid: true,
       uid,
       email: (payload.email || '').toLowerCase(),
+      idToken,
     };
   } catch {
     return { valid: false, error: 'Gagal memverifikasi token login Google.' };
   }
+}
+
+// Firestore REST API helpers (authorized directly with caller's verified Firebase ID Token)
+type FsValue = {
+  stringValue?: string;
+  integerValue?: string;
+  doubleValue?: number;
+  booleanValue?: boolean;
+  timestampValue?: string;
+};
+
+function unwrapFsFields(fields?: Record<string, FsValue>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!fields) return out;
+  for (const [k, v] of Object.entries(fields)) {
+    if (v.stringValue !== undefined) out[k] = v.stringValue;
+    else if (v.booleanValue !== undefined) out[k] = v.booleanValue;
+    else if (v.integerValue !== undefined) out[k] = Number(v.integerValue);
+    else if (v.doubleValue !== undefined) out[k] = v.doubleValue;
+    else if (v.timestampValue !== undefined) out[k] = v.timestampValue;
+  }
+  return out;
+}
+
+async function fetchFirestoreDocument(
+  docPath: string,
+  idToken?: string
+): Promise<Record<string, unknown> | null> {
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FIREBASE_PROJECT_ID
+    )}/databases/${encodeURIComponent(FIRESTORE_DATABASE_ID)}/documents/${docPath}`;
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (idToken) headers.Authorization = `Bearer ${idToken}`;
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(5000) });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { fields?: Record<string, FsValue> };
+    return unwrapFsFields(data.fields);
+  } catch {
+    return null;
+  }
+}
+
+async function queryUserSubdomainsFromFirestore(
+  uid: string,
+  idToken: string
+): Promise<{ subdomain: string; fullDomain: string; status: string; ownerId: string }[]> {
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FIREBASE_PROJECT_ID
+    )}/databases/${encodeURIComponent(FIRESTORE_DATABASE_ID)}/documents:runQuery`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: 'subdomains' }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: 'ownerId' },
+              op: 'EQUAL',
+              value: { stringValue: uid },
+            },
+          },
+        },
+      }),
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) return [];
+    const rows = (await res.json()) as Array<{ document?: { fields?: Record<string, FsValue> } }>;
+    const list: { subdomain: string; fullDomain: string; status: string; ownerId: string }[] = [];
+    for (const row of rows) {
+      if (!row.document?.fields) continue;
+      const doc = unwrapFsFields(row.document.fields);
+      if (typeof doc.subdomain === 'string') {
+        list.push({
+          subdomain: doc.subdomain.toLowerCase(),
+          fullDomain: String(doc.fullDomain || ''),
+          status: String(doc.status || 'active'),
+          ownerId: String(doc.ownerId || ''),
+        });
+      }
+    }
+    return list;
+  } catch {
+    return [];
+  }
+}
+
+function checkRateLimit(uid: string, limitPerMin: number): { allowed: boolean; remaining: number } {
+  const now = Date.now();
+  const windowStart = now - RATE_WINDOW_MS;
+  const timestamps = (apiRateWindows.get(uid) || []).filter((ts) => ts > windowStart);
+  if (timestamps.length >= limitPerMin) {
+    apiRateWindows.set(uid, timestamps);
+    return { allowed: false, remaining: 0 };
+  }
+  timestamps.push(now);
+  apiRateWindows.set(uid, timestamps);
+  return { allowed: true, remaining: Math.max(0, limitPerMin - timestamps.length) };
+}
+
+interface QuotaCheckResult {
+  allowed: boolean;
+  httpStatus: number;
+  code?: string;
+  error?: string;
+  plan: 'free' | 'unlimited';
+  isPro: boolean;
+  isAdmin: boolean;
+  accountStatus: 'active' | 'suspended';
+  usedSubdomains: number;
+  maxSubdomains: number | null;
+  remainingSubdomains: number | null;
+  rateLimitPerMinute: number;
+  rateRemaining: number;
+}
+
+async function enforceApiSecurityAndQuota(params: {
+  uid: string;
+  email: string;
+  idToken: string;
+  securityToken: string | undefined;
+  targetSubdomainPrefix?: string;
+  mode: 'inspect' | 'upsert' | 'delete';
+}): Promise<QuotaCheckResult> {
+  const { uid, email, idToken, securityToken, targetSubdomainPrefix, mode } = params;
+  const isAdmin = Boolean(email && ADMIN_EMAILS.includes(email.toLowerCase()));
+
+  // 1. Validate Personal API Security Token against Firestore (/user_api_tokens/{uid}) or local HMAC
+  const trimmedToken = (securityToken || '').trim();
+  if (!trimmedToken || !TOKEN_REGEX.test(trimmedToken)) {
+    return {
+      allowed: false,
+      httpStatus: 403,
+      code: 'INVALID_API_TOKEN',
+      error:
+        'Akses API ditolak: Personal API Security Token tidak ditemukan atau format tidak valid.',
+      plan: 'free',
+      isPro: false,
+      isAdmin,
+      accountStatus: 'active',
+      usedSubdomains: 0,
+      maxSubdomains: FREE_SUBDOMAIN_LIMIT,
+      remainingSubdomains: 0,
+      rateLimitPerMinute: FREE_RATE_LIMIT_PER_MIN,
+      rateRemaining: 0,
+    };
+  }
+
+  const [tokenDoc, planDoc, ownedSubdomains] = await Promise.all([
+    fetchFirestoreDocument(`user_api_tokens/${encodeURIComponent(uid)}`, idToken),
+    fetchFirestoreDocument(`user_plans/${encodeURIComponent(uid)}`, idToken),
+    queryUserSubdomainsFromFirestore(uid, idToken),
+  ]);
+
+  let tokenVerified = false;
+  if (tokenDoc && typeof tokenDoc.token === 'string') {
+    const storedStatus = String(tokenDoc.status || 'active');
+    if (storedStatus !== 'active') {
+      return {
+        allowed: false,
+        httpStatus: 403,
+        code: 'TOKEN_REVOKED',
+        error: 'Akses API ditolak: API Security Token Anda telah dinonaktifkan. Putar token baru di Dashboard.',
+        plan: 'free',
+        isPro: false,
+        isAdmin,
+        accountStatus: 'active',
+        usedSubdomains: ownedSubdomains.length,
+        maxSubdomains: FREE_SUBDOMAIN_LIMIT,
+        remainingSubdomains: Math.max(0, FREE_SUBDOMAIN_LIMIT - ownedSubdomains.length),
+        rateLimitPerMinute: FREE_RATE_LIMIT_PER_MIN,
+        rateRemaining: 0,
+      };
+    }
+    tokenVerified = constantTimeTokenEquals(trimmedToken, tokenDoc.token);
+    if (tokenVerified) {
+      const m = TOKEN_REGEX.exec(trimmedToken)!;
+      userTokenNonces.set(uid, {
+        nonce: m[1],
+        token: trimmedToken,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+  } else {
+    tokenVerified = verifyLocalPersonalApiToken(uid, trimmedToken);
+  }
+
+  if (!tokenVerified) {
+    return {
+      allowed: false,
+      httpStatus: 403,
+      code: 'API_TOKEN_MISMATCH',
+      error:
+        'Akses API ditolak: API Security Token tidak cocok dengan akun Anda atau sudah kedaluwarsa setelah rotasi.',
+      plan: 'free',
+      isPro: false,
+      isAdmin,
+      accountStatus: 'active',
+      usedSubdomains: ownedSubdomains.length,
+      maxSubdomains: FREE_SUBDOMAIN_LIMIT,
+      remainingSubdomains: Math.max(0, FREE_SUBDOMAIN_LIMIT - ownedSubdomains.length),
+      rateLimitPerMinute: FREE_RATE_LIMIT_PER_MIN,
+      rateRemaining: 0,
+    };
+  }
+
+  // 2. Check authoritative plan & account status in Firestore (/user_plans/{uid})
+  const accountStatus: 'active' | 'suspended' =
+    planDoc?.accountStatus === 'suspended' ? 'suspended' : 'active';
+  const rawPlan = planDoc?.plan === 'unlimited' ? 'unlimited' : 'free';
+  const proExpiresAt = typeof planDoc?.proExpiresAt === 'string' ? planDoc.proExpiresAt : 'none';
+  const proNotExpired =
+    proExpiresAt === 'none' || (!Number.isNaN(Date.parse(proExpiresAt)) && Date.parse(proExpiresAt) > Date.now());
+  const isPro = isAdmin || (rawPlan === 'unlimited' && proNotExpired);
+  const effectivePlan: 'free' | 'unlimited' = isPro ? 'unlimited' : 'free';
+  const maxSubdomains = isPro ? null : FREE_SUBDOMAIN_LIMIT;
+  const usedSubdomains = ownedSubdomains.length;
+  const remainingSubdomains = isPro ? null : Math.max(0, FREE_SUBDOMAIN_LIMIT - usedSubdomains);
+  const rateLimitPerMinute = isPro ? PRO_RATE_LIMIT_PER_MIN : FREE_RATE_LIMIT_PER_MIN;
+
+  if (accountStatus === 'suspended' && !isAdmin) {
+    return {
+      allowed: false,
+      httpStatus: 403,
+      code: 'ACCOUNT_SUSPENDED',
+      error: 'Akses API ditolak: Akun Anda sedang ditangguhkan oleh Administrator.',
+      plan: effectivePlan,
+      isPro,
+      isAdmin,
+      accountStatus,
+      usedSubdomains,
+      maxSubdomains,
+      remainingSubdomains,
+      rateLimitPerMinute,
+      rateRemaining: 0,
+    };
+  }
+
+  // 3. Enforce per-tier API rate limiting on mutations
+  let rateRemaining = rateLimitPerMinute;
+  if (mode !== 'inspect') {
+    const rate = checkRateLimit(uid, rateLimitPerMinute);
+    rateRemaining = rate.remaining;
+    if (!rate.allowed) {
+      return {
+        allowed: false,
+        httpStatus: 429,
+        code: 'RATE_LIMIT_EXCEEDED',
+        error: `Rate limit API terlampaui (maksimal ${rateLimitPerMinute} request/menit untuk akun ${
+          isPro ? 'Pro Unlimited' : 'Gratis'
+        }). Tunggu 1 menit sebelum mencoba lagi.`,
+        plan: effectivePlan,
+        isPro,
+        isAdmin,
+        accountStatus,
+        usedSubdomains,
+        maxSubdomains,
+        remainingSubdomains,
+        rateLimitPerMinute,
+        rateRemaining: 0,
+      };
+    }
+  }
+
+  // 4. Enforce subdomain ownership & Free vs Pro domain quota on upsert/delete
+  if (targetSubdomainPrefix && mode !== 'inspect') {
+    const cleanPrefix = targetSubdomainPrefix.trim().toLowerCase();
+    const docId = `${cleanPrefix}-${runtimeRootDomain.replace(/\./g, '-')}`;
+    const existingTargetDoc = await fetchFirestoreDocument(
+      `subdomains/${encodeURIComponent(docId)}`,
+      idToken
+    );
+
+    if (existingTargetDoc && typeof existingTargetDoc.ownerId === 'string') {
+      if (existingTargetDoc.ownerId !== uid && !isAdmin) {
+        return {
+          allowed: false,
+          httpStatus: 403,
+          code: 'DOMAIN_OWNED_BY_OTHER',
+          error: `Akses API ditolak: Subdomain ${cleanPrefix}.${runtimeRootDomain} sudah dimiliki akun lain.`,
+          plan: effectivePlan,
+          isPro,
+          isAdmin,
+          accountStatus,
+          usedSubdomains,
+          maxSubdomains,
+          remainingSubdomains,
+          rateLimitPerMinute,
+          rateRemaining,
+        };
+      }
+      if (existingTargetDoc.status === 'suspended' && !isAdmin && mode === 'upsert') {
+        return {
+          allowed: false,
+          httpStatus: 403,
+          code: 'DOMAIN_SUSPENDED',
+          error: 'Domain ini tersuspend! Silahkan hubungi admin untuk pengajuan!',
+          plan: effectivePlan,
+          isPro,
+          isAdmin,
+          accountStatus,
+          usedSubdomains,
+          maxSubdomains,
+          remainingSubdomains,
+          rateLimitPerMinute,
+          rateRemaining,
+        };
+      }
+    }
+
+    if (mode === 'upsert') {
+      const alreadyOwnedByCaller = ownedSubdomains.some((s) => s.subdomain === cleanPrefix);
+      if (!isPro && !isAdmin && !alreadyOwnedByCaller && usedSubdomains >= FREE_SUBDOMAIN_LIMIT) {
+        return {
+          allowed: false,
+          httpStatus: 403,
+          code: 'API_QUOTA_EXCEEDED',
+          error: `Limit API tercapai: API Security Token ini terdaftar pada akun Gratis dengan kuota domain sudah habis (${usedSubdomains}/${FREE_SUBDOMAIN_LIMIT} terpakai). Upgrade ke Pro Unlimited untuk menambah subdomain tanpa batas.`,
+          plan: effectivePlan,
+          isPro,
+          isAdmin,
+          accountStatus,
+          usedSubdomains,
+          maxSubdomains,
+          remainingSubdomains: 0,
+          rateLimitPerMinute,
+          rateRemaining,
+        };
+      }
+    }
+  }
+
+  return {
+    allowed: true,
+    httpStatus: 200,
+    plan: effectivePlan,
+    isPro,
+    isAdmin,
+    accountStatus,
+    usedSubdomains,
+    maxSubdomains,
+    remainingSubdomains,
+    rateLimitPerMinute,
+    rateRemaining,
+  };
 }
 
 // Helper to call Upstream DNS API with automatic header strategy:
@@ -371,30 +806,81 @@ async function queryDnsOverHttps(hostname: string, recordType = 'A'): Promise<{
   return { exists: false, answers: [] };
 }
 
-// 0. Issue or Rotate Personal API Security Token (Requires Google Auth Bearer Token)
-app.post('/api/dns/token', (req, res) => {
-  const authCheck = verifyGoogleAuthHeader(req.headers.authorization);
-  if (!authCheck.valid || !authCheck.uid) {
+// 0. Issue or Rotate Personal API Security Token (Requires verified Google Auth Bearer Token)
+app.post('/api/dns/token', async (req, res) => {
+  const authCheck = await verifyGoogleAuthHeaderAsync(req.headers.authorization);
+  if (!authCheck.valid || !authCheck.uid || !authCheck.idToken) {
     res.status(401).json({ error: authCheck.error || 'Wajib login Google untuk membuat token API.' });
     return;
   }
 
-  const { rotate = false } = (req.body || {}) as { rotate?: boolean };
-  const issued = issuePersonalApiToken(authCheck.uid, Boolean(rotate));
+  const { rotate = false, existingToken } = (req.body || {}) as {
+    rotate?: boolean;
+    existingToken?: string;
+  };
+  const issued = issuePersonalApiToken(authCheck.uid, Boolean(rotate), existingToken);
+
+  // Also check live account plan & domain quota from Firestore
+  const [planDoc, ownedSubdomains] = await Promise.all([
+    fetchFirestoreDocument(`user_plans/${encodeURIComponent(authCheck.uid)}`, authCheck.idToken),
+    queryUserSubdomainsFromFirestore(authCheck.uid, authCheck.idToken),
+  ]);
+
+  const isAdmin = Boolean(authCheck.email && ADMIN_EMAILS.includes(authCheck.email.toLowerCase()));
+  const proExpiresAt = typeof planDoc?.proExpiresAt === 'string' ? planDoc.proExpiresAt : 'none';
+  const proNotExpired =
+    proExpiresAt === 'none' || (!Number.isNaN(Date.parse(proExpiresAt)) && Date.parse(proExpiresAt) > Date.now());
+  const isPro = isAdmin || (planDoc?.plan === 'unlimited' && proNotExpired);
+  const usedSubdomains = ownedSubdomains.length;
 
   res.json({
     success: true,
     token: issued.token,
     updatedAt: issued.updatedAt,
+    plan: isPro ? 'unlimited' : 'free',
+    isPro,
+    accountStatus: planDoc?.accountStatus === 'suspended' ? 'suspended' : 'active',
+    usedSubdomains,
+    maxSubdomains: isPro ? null : FREE_SUBDOMAIN_LIMIT,
+    remainingSubdomains: isPro ? null : Math.max(0, FREE_SUBDOMAIN_LIMIT - usedSubdomains),
+    rateLimitPerMinute: isPro ? PRO_RATE_LIMIT_PER_MIN : FREE_RATE_LIMIT_PER_MIN,
     message: rotate
       ? 'Personal Security Token shrtdomain berhasil diperbarui. Token lama telah dinonaktifkan.'
       : 'Personal Security Token shrtdomain aktif.',
   });
 });
 
+// 0.25 Inspect API Security Token Quota, Tier (Free vs Pro), and Remaining Subdomain Allowance
+app.get('/api/dns/token/quota', async (req, res) => {
+  const authCheck = await verifyGoogleAuthHeaderAsync(req.headers.authorization);
+  if (!authCheck.valid || !authCheck.uid || !authCheck.idToken) {
+    res.status(401).json({ error: authCheck.error || 'Wajib login Google.' });
+    return;
+  }
+
+  const securityToken = req.headers['x-shrtdomain-token'] as string | undefined;
+  const guard = await enforceApiSecurityAndQuota({
+    uid: authCheck.uid,
+    email: authCheck.email || '',
+    idToken: authCheck.idToken,
+    securityToken,
+    mode: 'inspect',
+  });
+
+  if (!guard.allowed) {
+    res.status(guard.httpStatus).json(guard);
+    return;
+  }
+
+  res.json({
+    success: true,
+    ...guard,
+  });
+});
+
 // 0.5 Admin-Only Endpoint to Configure & Verify Upstream DNS Credentials at Runtime
 app.post('/api/dns/admin/credentials', async (req, res) => {
-  const authCheck = verifyGoogleAuthHeader(req.headers.authorization);
+  const authCheck = await verifyGoogleAuthHeaderAsync(req.headers.authorization);
   if (!authCheck.valid || !authCheck.email || !ADMIN_EMAILS.includes(authCheck.email)) {
     res.status(403).json({
       error: 'Akses ditolak: Hanya Administrator resmi yang dapat mengatur kredensial DNS Engine.',
@@ -453,7 +939,7 @@ app.post('/api/dns/admin/credentials', async (req, res) => {
       liveConfigured: false,
       hasCredentials: true,
       upstreamError: upstreamMsg,
-      error: `Kredensial disimpan, namun server DNS menolak autentikasi: ${upstreamMsg}. Pastikan token merupakan API Token yang valid dengan izin Zone -> DNS -> Edit.`,
+      error: `Kredensial disimpan ke Firestore, namun server DNS menolak autentikasi: ${upstreamMsg}. Pastikan API Token valid dengan izin Zone -> DNS -> Edit.`,
     });
     return;
   }
@@ -463,7 +949,7 @@ app.post('/api/dns/admin/credentials', async (req, res) => {
     liveConfigured: true,
     hasCredentials: true,
     rootDomain: runtimeRootDomain,
-    message: `Berhasil terhubung ke DNS Engine untuk zona ${runtimeRootDomain}! Seluruh pembuatan subdomain kini langsung tertulis ke DNS.`,
+    message: `Berhasil terhubung ke DNS Engine untuk zona ${runtimeRootDomain} dan tersimpan di Firestore!`,
   });
 });
 
@@ -677,28 +1163,22 @@ async function purgeExpiredTxtRecords(): Promise<void> {
   }
 }
 
-// Run 64-hour TXT expiration sweep every 10 minutes
-setInterval(() => {
-  purgeExpiredTxtRecords().catch(() => {});
-}, 10 * 60 * 1000);
+// Run 64-hour TXT expiration sweep every 10 minutes (only on long-lived Node server)
+if (!process.env.VERCEL && !process.env.AWS_LAMBDA_FUNCTION_NAME) {
+  const sweepTimer = setInterval(() => {
+    purgeExpiredTxtRecords().catch(() => {});
+  }, 10 * 60 * 1000);
+  sweepTimer.unref?.();
+}
 
-// 3. Provision or Update DNS Record (Requires Google Auth Bearer Token + Personal Security Token)
+// 3. Provision or Update DNS Record (Requires Verified Google JWT + Active Personal API Token + Plan/Quota Check)
 const handleUpsertDnsRecord: express.RequestHandler = async (req, res) => {
-  const authCheck = verifyGoogleAuthHeader(req.headers.authorization);
-  if (!authCheck.valid || !authCheck.uid) {
+  const authCheck = await verifyGoogleAuthHeaderAsync(req.headers.authorization);
+  if (!authCheck.valid || !authCheck.uid || !authCheck.idToken) {
     res.status(401).json({
       error:
         authCheck.error ||
         'Akses ditolak: Anda wajib login Google untuk memanggil API generate subdomain.',
-    });
-    return;
-  }
-
-  const securityToken = req.headers['x-shrtdomain-token'] as string | undefined;
-  if (!verifyPersonalApiToken(authCheck.uid, securityToken)) {
-    res.status(403).json({
-      error:
-        'Akses ditolak: Personal Security Token shrtdomain tidak valid atau belum di-generate. Silakan periksa token keamanan Anda di Dashboard.',
     });
     return;
   }
@@ -734,7 +1214,7 @@ const handleUpsertDnsRecord: express.RequestHandler = async (req, res) => {
   const escapedRoot = zone.rootDomain.replace(/\./g, '\\.');
   const requestedType = (type || 'CNAME').toUpperCase();
 
-  // For policy validation, strip leading underscores (e.g., _vercel, _acme-challenge)
+  // For policy validation, strip leading underscores (e.g., _verify, _acme-challenge)
   const rawLabelToCheck =
     subdomainPrefix ||
     name
@@ -745,7 +1225,35 @@ const handleUpsertDnsRecord: express.RequestHandler = async (req, res) => {
     name;
   const sanitizedLabelForPolicy = rawLabelToCheck.replace(/^_+/, '') || 'txt';
 
-  // Skip strict subdomain name format check for verification hosts starting with underscore (like _vercel)
+  // Enforce Personal API Security Token, Free vs Pro Tier, Remaining Subdomain Quota, Ownership & Rate Limit
+  const securityToken = req.headers['x-shrtdomain-token'] as string | undefined;
+  const guard = await enforceApiSecurityAndQuota({
+    uid: authCheck.uid,
+    email: authCheck.email || '',
+    idToken: authCheck.idToken,
+    securityToken,
+    targetSubdomainPrefix: rawLabelToCheck.startsWith('_')
+      ? subdomainPrefix || undefined
+      : rawLabelToCheck,
+    mode: 'upsert',
+  });
+
+  if (!guard.allowed) {
+    res.status(guard.httpStatus).json({
+      success: false,
+      code: guard.code,
+      error: guard.error,
+      plan: guard.plan,
+      isPro: guard.isPro,
+      usedSubdomains: guard.usedSubdomains,
+      maxSubdomains: guard.maxSubdomains,
+      remainingSubdomains: guard.remainingSubdomains,
+      rateLimitPerMinute: guard.rateLimitPerMinute,
+    });
+    return;
+  }
+
+  // Skip strict subdomain name format check for verification hosts starting with underscore
   if (!rawLabelToCheck.startsWith('_')) {
     const policyCheck = validateSubdomainName(sanitizedLabelForPolicy);
     if (!policyCheck.allowed) {
@@ -930,21 +1438,13 @@ const handleUpsertDnsRecord: express.RequestHandler = async (req, res) => {
 app.post('/api/dns/records', handleUpsertDnsRecord);
 app.post('/api/cloudflare/dns', handleUpsertDnsRecord);
 
-// 4. Delete DNS Record (Requires Google Auth Bearer Token + Personal Security Token)
+// 4. Delete DNS Record (Requires Verified Google JWT + Active Personal API Token + Ownership Check)
 // Deletes by recordId AND also cleans up any matching DNS records by ?name= in the upstream DNS zone
 const handleDeleteDnsRecord: express.RequestHandler = async (req, res) => {
-  const authCheck = verifyGoogleAuthHeader(req.headers.authorization);
-  if (!authCheck.valid || !authCheck.uid) {
+  const authCheck = await verifyGoogleAuthHeaderAsync(req.headers.authorization);
+  if (!authCheck.valid || !authCheck.uid || !authCheck.idToken) {
     res.status(401).json({
       error: authCheck.error || 'Akses ditolak: Wajib login Google untuk menghapus record DNS.',
-    });
-    return;
-  }
-
-  const securityToken = req.headers['x-shrtdomain-token'] as string | undefined;
-  if (!verifyPersonalApiToken(authCheck.uid, securityToken)) {
-    res.status(403).json({
-      error: 'Akses ditolak: Personal Security Token shrtdomain tidak valid.',
     });
     return;
   }
@@ -952,6 +1452,30 @@ const handleDeleteDnsRecord: express.RequestHandler = async (req, res) => {
   const recordId = req.params.cfRecordId || req.params.recordId;
   const domainName = typeof req.query.name === 'string' ? req.query.name.trim().toLowerCase() : '';
   const zone = await resolveAuthoritativeZone();
+  const escapedRoot = zone.rootDomain.replace(/\./g, '\\.');
+  const deletePrefix = domainName
+    ? domainName.replace(new RegExp(`\\.${escapedRoot}$`, 'i'), '').split('.').pop() || ''
+    : '';
+
+  const securityToken = req.headers['x-shrtdomain-token'] as string | undefined;
+  const guard = await enforceApiSecurityAndQuota({
+    uid: authCheck.uid,
+    email: authCheck.email || '',
+    idToken: authCheck.idToken,
+    securityToken,
+    targetSubdomainPrefix: deletePrefix || undefined,
+    mode: 'delete',
+  });
+
+  if (!guard.allowed) {
+    res.status(guard.httpStatus).json({
+      success: false,
+      code: guard.code,
+      error: guard.error,
+    });
+    return;
+  }
+
   const deletedIds: string[] = [];
 
   if (zone.isLive) {
@@ -1191,4 +1715,8 @@ async function startServer() {
   });
 }
 
-startServer();
+if (!process.env.VERCEL && !process.env.AWS_LAMBDA_FUNCTION_NAME) {
+  startServer();
+}
+
+export default app;

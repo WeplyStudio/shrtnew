@@ -81,7 +81,7 @@ export const UpgradePlanModal: React.FC<UpgradePlanModalProps> = ({
               </li>
               <li className="flex items-center gap-2">
                 <Check className="w-4 h-4 text-[#2563EB] shrink-0" />
-                <span>Sinkronisasi DNS Only (A, AAAA, CNAME &amp; TXT) anti-bentrok Vercel</span>
+                <span>Sinkronisasi DNS Only (A, AAAA, CNAME &amp; TXT) anti-bentrok Cloud Hosting &amp; VPS</span>
               </li>
               <li className="flex items-center gap-2">
                 <Check className="w-4 h-4 text-[#2563EB] shrink-0" />

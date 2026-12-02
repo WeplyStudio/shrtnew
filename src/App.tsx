@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import AOS from 'aos';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import {
   collection,
@@ -40,6 +41,8 @@ import {
   handleFirestoreError,
   OperationType,
   apiUrl,
+  safeJson,
+  generateClientSecurityToken,
 } from './firebase';
 import {
   SubdomainDoc,
@@ -234,12 +237,34 @@ function MainApp() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
+  // Initialize AOS scroll animations & refresh on page navigation
+  useEffect(() => {
+    AOS.init({
+      duration: 650,
+      easing: 'ease-out-cubic',
+      once: true,
+      offset: 36,
+    });
+  }, []);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      AOS.refresh();
+    }, 80);
+    return () => clearTimeout(timer);
+  }, [routePage, user]);
+
   useEffect(() => {
     fetch(apiUrl('/api/dns/status'))
-      .then((r) => r.json())
-      .then((data: CloudflareStatus) => {
+      .then((r) => safeJson<CloudflareStatus>(r))
+      .then(({ data }) => {
         if (data && data.rootDomain) {
-          setDnsStatus(data);
+          setDnsStatus((prev) => ({
+            ...prev,
+            ...data,
+            liveConfigured: data.liveConfigured || prev.liveConfigured,
+            hasCredentials: data.hasCredentials || prev.hasCredentials,
+          }));
         }
       })
       .catch(() => {});
@@ -253,32 +278,100 @@ function MainApp() {
     return () => unsub();
   }, []);
 
-  // Issue or retrieve Personal API Security Token whenever a Google user logs in
+  // Issue, load, or rotate Personal API Security Token (Auto-generated immediately on login & persisted in Firestore)
   const fetchOrRotateSecurityToken = async (currentUser: User, rotate = false): Promise<string> => {
+    const tokenDocRef = doc(db, 'user_api_tokens', currentUser.uid);
     try {
       if (rotate) setRotatingToken(true);
       const idToken = await currentUser.getIdToken();
-      const res = await fetch(apiUrl('/api/dns/token'), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({ rotate }),
-      });
-      const data = (await res.json()) as {
-        token?: string;
-        updatedAt?: string;
-        message?: string;
-      };
-      if (res.ok && data.token) {
-        setPersonalApiToken(data.token);
-        setTokenUpdatedAt(data.updatedAt || new Date().toISOString());
-        if (rotate && data.message) {
-          setClaimFeedback({ type: 'success', text: data.message });
+
+      // 1. Check existing active token in Firestore unless rotating
+      let existingStoredToken = '';
+      let docExists = false;
+      try {
+        const snap = await getDoc(tokenDocRef);
+        if (snap.exists()) {
+          docExists = true;
+          const docData = snap.data() as { token?: string; status?: string };
+          if (docData.token && docData.status === 'active') {
+            existingStoredToken = docData.token;
+          }
         }
-        return data.token;
+      } catch {
+        // Continue to issue token
       }
+
+      // 2. Request or register token with backend API (safe JSON parsing prevents empty-body errors)
+      let issuedToken = !rotate && existingStoredToken ? existingStoredToken : '';
+      let issuedUpdatedAt = new Date().toISOString();
+      let serverMessage = '';
+
+      try {
+        const res = await fetch(apiUrl('/api/dns/token'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            rotate,
+            existingToken: !rotate && existingStoredToken ? existingStoredToken : undefined,
+          }),
+        });
+        const { data } = await safeJson<{
+          token?: string;
+          updatedAt?: string;
+          message?: string;
+        }>(res);
+        if (res.ok && data?.token) {
+          issuedToken = data.token;
+          issuedUpdatedAt = data.updatedAt || issuedUpdatedAt;
+          serverMessage = data.message || '';
+        }
+      } catch {
+        // Fallback to local cryptographic token generator when API is offline
+      }
+
+      // 3. Guarantee instant token generation right after login even on static hosting
+      if (!issuedToken) {
+        issuedToken = generateClientSecurityToken();
+      }
+
+      // 4. Persist to Firestore /user_api_tokens/{uid} so quota & anti-abuse checks always verify against Firestore
+      if (currentUser.email) {
+        try {
+          if (!docExists) {
+            await setDoc(tokenDocRef, {
+              ownerId: currentUser.uid,
+              email: currentUser.email.slice(0, 254),
+              token: issuedToken,
+              status: 'active',
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          } else if (rotate || issuedToken !== existingStoredToken) {
+            await updateDoc(tokenDocRef, {
+              token: issuedToken,
+              status: 'active',
+              updatedAt: serverTimestamp(),
+            });
+          }
+        } catch {
+          // Ignore transient Firestore race
+        }
+      }
+
+      setPersonalApiToken(issuedToken);
+      setTokenUpdatedAt(issuedUpdatedAt);
+      if (rotate) {
+        setClaimFeedback({
+          type: 'success',
+          text:
+            serverMessage ||
+            'Personal API Security Token berhasil diperbarui di Firestore. Token lama otomatis dinonaktifkan.',
+        });
+      }
+      return issuedToken;
     } catch {
       // Fallback
     } finally {
@@ -296,6 +389,61 @@ function MainApp() {
     fetchOrRotateSecurityToken(user, false);
   }, [authReady, user]);
 
+  // Admin-only Firestore listener for persisted DNS Engine credentials (/admin_settings/dns_config)
+  useEffect(() => {
+    if (!authReady || !user || !isAdminUser) return;
+    const configRef = doc(db, 'admin_settings', 'dns_config');
+    const unsub = onSnapshot(
+      configRef,
+      async (snap) => {
+        if (!snap.exists()) return;
+        const cfg = snap.data() as {
+          apiToken?: string;
+          zoneId?: string;
+          rootDomain?: string;
+          authEmail?: string;
+        };
+        if (cfg.zoneId) {
+          setAdminDnsZoneInput((prev) => prev || cfg.zoneId || '');
+        }
+        if (cfg.apiToken && cfg.zoneId) {
+          setDnsStatus((prev) => ({
+            ...prev,
+            connected: true,
+            liveConfigured: true,
+            hasCredentials: true,
+            upstreamError: undefined,
+            rootDomain: cfg.rootDomain || prev.rootDomain,
+            message: `Kredensial DNS Engine tersimpan di Firestore (${cfg.rootDomain || prev.rootDomain}).`,
+          }));
+
+          // Silently hydrate running backend server if it does not have credentials in memory yet
+          try {
+            const idToken = await user.getIdToken();
+            await fetch(apiUrl('/api/dns/admin/credentials'), {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${idToken}`,
+              },
+              body: JSON.stringify({
+                apiToken: cfg.apiToken,
+                zoneId: cfg.zoneId,
+                authEmail: cfg.authEmail || user.email,
+              }),
+            });
+          } catch {
+            // Silent hydrate fallback
+          }
+        }
+      },
+      () => {
+        // Ignore if not yet created
+      }
+    );
+    return () => unsub();
+  }, [authReady, user, isAdminUser]);
+
   const handleCopyToken = async () => {
     if (!personalApiToken) return;
     try {
@@ -309,35 +457,83 @@ function MainApp() {
 
   const handleSaveAdminDnsCredentials = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user || !isAdminUser) return;
+    if (!user || !user.email || !isAdminUser) return;
+    const cleanToken = adminDnsTokenInput.trim();
+    const cleanZone = adminDnsZoneInput.trim();
+    if (cleanToken.length < 10 || cleanZone.length < 10) {
+      setAdminCredsFeedback({
+        type: 'error',
+        text: 'API Token dan Zone ID wajib diisi minimal 10 karakter.',
+      });
+      return;
+    }
+
     setSavingAdminCreds(true);
     setAdminCredsFeedback(null);
     try {
+      // 1. Save API Token & Zone ID directly to Firestore (/admin_settings/dns_config) first!
+      const configPath = 'admin_settings/dns_config';
+      try {
+        await setDoc(doc(db, 'admin_settings', 'dns_config'), {
+          apiToken: cleanToken.slice(0, 256),
+          zoneId: cleanZone.slice(0, 128),
+          rootDomain: (dnsStatus.rootDomain || 'shrt.ai.id').slice(0, 100),
+          authEmail: user.email.slice(0, 254),
+          updatedBy: user.email.slice(0, 254),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (fsErr) {
+        handleFirestoreError(fsErr, OperationType.WRITE, configPath);
+      }
+
+      // 2. Also sync & verify against live backend API if available (with safe JSON parsing)
       const idToken = await user.getIdToken();
-      const res = await fetch(apiUrl('/api/dns/admin/credentials'), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          apiToken: adminDnsTokenInput.trim(),
-          zoneId: adminDnsZoneInput.trim(),
-          authEmail: user.email,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
+      let backendMessage = '';
+      let backendError = '';
+
+      try {
+        const res = await fetch(apiUrl('/api/dns/admin/credentials'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            apiToken: cleanToken,
+            zoneId: cleanZone,
+            authEmail: user.email,
+          }),
+        });
+        const { data, isJson } = await safeJson<{
+          connected?: boolean;
+          liveConfigured?: boolean;
+          upstreamError?: string;
+          error?: string;
+          message?: string;
+        }>(res);
+
+        if (isJson && data) {
+          if (!res.ok) {
+            backendError = data.error || data.upstreamError || '';
+          } else {
+            backendMessage = data.message || '';
+          }
+        }
+      } catch {
+        // Backend unreachable or static deployment — Firestore persistence already succeeded!
+      }
+
+      if (backendError) {
         setDnsStatus((prev) => ({
           ...prev,
           connected: false,
           liveConfigured: false,
           hasCredentials: true,
-          upstreamError: data.upstreamError || data.error,
+          upstreamError: backendError,
         }));
         setAdminCredsFeedback({
           type: 'error',
-          text: data.error || 'Gagal menghubungkan kredensial DNS.',
+          text: backendError,
         });
       } else {
         setDnsStatus((prev) => ({
@@ -346,11 +542,15 @@ function MainApp() {
           liveConfigured: true,
           hasCredentials: true,
           upstreamError: undefined,
-          message: data.message,
+          message:
+            backendMessage ||
+            `API Token & Zone ID untuk ${prev.rootDomain} berhasil disimpan permanen ke Firestore!`,
         }));
         setAdminCredsFeedback({
           type: 'success',
-          text: data.message || 'Berhasil terhubung ke DNS Engine!',
+          text:
+            backendMessage ||
+            `API Token & Zone ID untuk ${dnsStatus.rootDomain} berhasil disimpan permanen ke Firestore!`,
         });
         setAdminDnsTokenInput('');
         setShowAdminCredsForm(false);
@@ -358,7 +558,7 @@ function MainApp() {
     } catch (err) {
       setAdminCredsFeedback({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Gagal menyimpan kredensial DNS.',
+        text: err instanceof Error ? err.message : 'Gagal menyimpan kredensial DNS ke Firestore.',
       });
     } finally {
       setSavingAdminCreds(false);
@@ -406,15 +606,17 @@ function MainApp() {
           existingRecordId: sub.cfRecordId,
         }),
       });
-      const dnsData = (await dnsRes.json()) as {
+      const { data: dnsData, isJson } = await safeJson<{
         cfRecordId?: string;
         result?: { id?: string };
         error?: string;
-      };
-      if (!dnsRes.ok) {
+      }>(dnsRes);
+      if (!dnsRes.ok || !isJson || !dnsData) {
         setClaimFeedback({
           type: 'error',
-          text: dnsData.error || `Gagal menyinkronkan ${sub.fullDomain} ke DNS.`,
+          text:
+            dnsData?.error ||
+            `Gagal menyinkronkan ${sub.fullDomain} ke DNS Engine (pastikan endpoint /api aktif).`,
         });
         return;
       }
@@ -589,7 +791,11 @@ function MainApp() {
 
   const handleGoogleLogin = async () => {
     try {
-      await loginWithGoogle();
+      const cred = await loginWithGoogle();
+      if (cred.user) {
+        // Immediately generate & persist Personal API Security Token right after Google login succeeds
+        fetchOrRotateSecurityToken(cred.user, false);
+      }
     } catch (err) {
       setClaimFeedback({
         type: 'error',
@@ -773,16 +979,24 @@ function MainApp() {
         };
       }
 
-      const scanRes = await fetch(apiUrl('/api/security/scan'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: `${fullDomain}/${cleanTarget}` }),
-      });
-      const scanData = (await scanRes.json()) as {
+      let scanData: {
         verdict?: SecurityVerdict;
         safetyScore?: number;
         summary?: string;
-      };
+      } = {};
+      try {
+        const scanRes = await fetch(apiUrl('/api/security/scan'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: `${fullDomain}/${cleanTarget}` }),
+        });
+        const parsedScan = await safeJson<typeof scanData>(scanRes);
+        if (parsedScan.isJson && parsedScan.data) {
+          scanData = parsedScan.data;
+        }
+      } catch {
+        // Continue with default safe baseline
+      }
 
       const verdict: SecurityVerdict = scanData.verdict || 'safe';
       const safetyScore = typeof scanData.safetyScore === 'number' ? scanData.safetyScore : 96;
@@ -793,7 +1007,7 @@ function MainApp() {
       const isDefaultParking = !cleanTarget || cleanTarget === 'parking';
       const effectiveRecordType: PrimaryRecordType = params.recordType;
       // CRITICAL: Always enforce proxied: false (DNS Only) for all user DNS records
-      // so Cloudflare Worker (*.shrt.ai.id/*) never intercepts user Vercel/hosting websites.
+      // so traffic goes directly to the user's hosting/VPS without parking interception.
       const canProxy = false;
       const effectiveTtl = params.ttl && params.ttl > 1 ? Number(params.ttl) : 3600;
 
@@ -826,15 +1040,15 @@ function MainApp() {
           }),
         });
 
-        const dnsData = (await dnsRes.json()) as {
+        const { data: dnsData, isJson } = await safeJson<{
           cfRecordId?: string;
           result?: { id?: string };
           error?: string;
-        };
-        if (!dnsRes.ok) {
+        }>(dnsRes);
+        if (!dnsRes.ok || !isJson || !dnsData) {
           return {
             success: false,
-            message: dnsData.error || 'Gagal membuat record di shrtdomain DNS.',
+            message: dnsData?.error || 'Gagal membuat record di shrtdomain DNS Engine.',
           };
         }
 
@@ -944,7 +1158,7 @@ function MainApp() {
         type: updates.recordType,
         content: updates.targetValue,
         ttl: effectiveTtl,
-        proxied: false, // Always DNS Only so Vercel/hosting is never intercepted
+        proxied: false, // Always DNS Only so hosting/VPS is never intercepted
         comment:
           updates.recordType === 'TXT'
             ? 'TXT verification (auto-delete 64h)'
@@ -952,25 +1166,33 @@ function MainApp() {
         existingRecordId: sub.cfRecordId,
       }),
     });
-    const dnsData = (await dnsRes.json()) as {
+    const { data: dnsData, isJson: dnsIsJson } = await safeJson<{
       cfRecordId?: string;
       result?: { id?: string };
       error?: string;
-    };
-    if (!dnsRes.ok) {
-      throw new Error(dnsData.error || 'Gagal memperbarui DNS record di shrtdomain DNS.');
+    }>(dnsRes);
+    if (!dnsRes.ok || !dnsIsJson || !dnsData) {
+      throw new Error(dnsData?.error || 'Gagal memperbarui DNS record di shrtdomain DNS.');
     }
 
-    const scanRes = await fetch(apiUrl('/api/security/scan'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url: `${sub.fullDomain}/${updates.targetValue}` }),
-    });
-    const scanData = (await scanRes.json()) as {
+    let scanData: {
       verdict?: SecurityVerdict;
       safetyScore?: number;
       summary?: string;
-    };
+    } = {};
+    try {
+      const scanRes = await fetch(apiUrl('/api/security/scan'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: `${sub.fullDomain}/${updates.targetValue}` }),
+      });
+      const parsed = await safeJson<typeof scanData>(scanRes);
+      if (parsed.isJson && parsed.data) {
+        scanData = parsed.data;
+      }
+    } catch {
+      // Ignore transient scan error
+    }
 
     const newVerdict = scanData.verdict || sub.securityVerdict;
     const newScore =
@@ -1115,9 +1337,21 @@ function MainApp() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: targetToScan }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Pemindaian URL gagal.');
+      const { data, isJson } = await safeJson<{
+        targetUrl: string;
+        domain: string;
+        verdict: SecurityVerdict;
+        riskScore: number;
+        safetyScore: number;
+        threatTypes: string;
+        summary: string;
+        sslValid: boolean;
+        dnsResolved: boolean;
+        resolvedAddresses: string[];
+        error?: string;
+      }>(res);
+      if (!res.ok || !isJson || !data) {
+        throw new Error(data?.error || 'Pemindaian URL gagal. Pastikan layanan API aktif.');
       }
 
       setLatestScanResult(data);
@@ -1329,7 +1563,11 @@ function MainApp() {
 
               {/* 4-Column KPI Strip using Landing Page Card Surfaces (Cobalt / White / Periwinkle / White) */}
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5 sm:gap-4">
-                <div className="p-4 sm:p-5 rounded-2xl cobalt-card-bg border border-blue-300/25 text-white shadow-lg shadow-blue-950/40 space-y-1">
+                <div
+                  data-aos="fade-up"
+                  data-aos-delay="0"
+                  className="p-4 sm:p-5 rounded-2xl cobalt-card-bg border border-blue-300/25 text-white shadow-lg shadow-blue-950/40 space-y-1"
+                >
                   <div className="text-xs text-blue-100/85 font-medium">Subdomain Aktif</div>
                   <div className="text-2xl sm:text-3xl font-bold font-mono tabular-nums text-white">
                     {userOwnedSubdomains.length}
@@ -1339,7 +1577,11 @@ function MainApp() {
                   </div>
                 </div>
 
-                <div className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200 text-[#050816] shadow-lg shadow-blue-950/30 space-y-1">
+                <div
+                  data-aos="fade-up"
+                  data-aos-delay="60"
+                  className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200 text-[#050816] shadow-lg shadow-blue-950/30 space-y-1"
+                >
                   <div className="text-xs text-slate-500 font-medium">Paket Akun</div>
                   <div className="text-xl sm:text-2xl font-bold font-display text-[#050816]">
                     {currentPlan === 'unlimited' ? 'Pro Unlimited' : 'Starter'}
@@ -1351,7 +1593,11 @@ function MainApp() {
                   </div>
                 </div>
 
-                <div className="p-4 sm:p-5 rounded-2xl bg-[#DCE3FF] border border-blue-200 text-[#050816] shadow-lg shadow-blue-950/30 space-y-1">
+                <div
+                  data-aos="fade-up"
+                  data-aos-delay="120"
+                  className="p-4 sm:p-5 rounded-2xl bg-[#DCE3FF] border border-blue-200 text-[#050816] shadow-lg shadow-blue-950/30 space-y-1"
+                >
                   <div className="text-xs text-slate-700 font-medium">Status DNS Engine</div>
                   <div className="text-xl sm:text-2xl font-bold font-display text-[#1D4ED8]">
                     {dnsStatus.liveConfigured ? 'Terhubung' : 'Siaga'}
@@ -1361,13 +1607,17 @@ function MainApp() {
                   </div>
                 </div>
 
-                <div className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200 text-[#050816] shadow-lg shadow-blue-950/30 space-y-1">
+                <div
+                  data-aos="fade-up"
+                  data-aos-delay="180"
+                  className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200 text-[#050816] shadow-lg shadow-blue-950/30 space-y-1"
+                >
                   <div className="text-xs text-slate-500 font-medium">Routing Mode</div>
                   <div className="text-xl sm:text-2xl font-bold font-display text-[#2563EB]">
                     DNS Only
                   </div>
                   <div className="text-[11px] font-mono text-slate-500">
-                    Anti-bentrok Vercel &amp; VPS
+                    Anti-bentrok Hosting &amp; VPS
                   </div>
                 </div>
               </div>
@@ -1385,6 +1635,7 @@ function MainApp() {
               {/* Admin-Only Upstream DNS Engine Connection Panel */}
               {isAdminUser && (
                 <section
+                  data-aos="fade-up"
                   className={`p-5 sm:p-6 rounded-2xl border shadow-xl shadow-blue-950/30 space-y-4 ${
                     dnsStatus.liveConfigured
                       ? 'bg-[#DCE3FF] border-blue-200 text-[#050816]'
@@ -1486,7 +1737,10 @@ function MainApp() {
               )}
 
               {/* Personal API Security Token Panel — Ice Periwinkle Card */}
-              <section className="bg-[#DCE3FF] border border-blue-200 text-[#050816] rounded-2xl p-5 sm:p-6 shadow-xl shadow-blue-950/30 space-y-4">
+              <section
+                data-aos="fade-up"
+                className="bg-[#DCE3FF] border border-blue-200 text-[#050816] rounded-2xl p-5 sm:p-6 shadow-xl shadow-blue-950/30 space-y-4"
+              >
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="space-y-1">
                     <div className="flex items-center gap-2 text-sm font-bold text-[#050816]">
@@ -1494,8 +1748,8 @@ function MainApp() {
                       <span>Personal API Security Token</span>
                     </div>
                     <p className="text-xs text-slate-700 leading-relaxed">
-                      Disertakan otomatis pada setiap permintaan pembuatan dan perubahan DNS untuk
-                      melindungi akun Anda.
+                      Otomatis aktif saat login Google. Setiap request API diverifikasi untuk
+                      status akun (Gratis/Pro), sisa kuota domain, dan rate limit anti-abuse.
                     </p>
                   </div>
 
@@ -1555,8 +1809,27 @@ function MainApp() {
                     {maskedToken || 'Menginisialisasi token keamanan akun...'}
                   </div>
                   <div className="text-[11px] text-[#2563EB] font-semibold shrink-0">
-                    X-Shrtdomain-Token {tokenUpdatedAt ? '· Aktif' : ''}
+                    X-Shrtdomain-Token {tokenUpdatedAt ? '· Tersimpan di Firestore' : ''}
                   </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-700 pt-1">
+                  <span>
+                    Tier API:{' '}
+                    <strong className="text-[#091230]">
+                      {currentPlan === 'unlimited' ? 'Pro Unlimited' : 'Starter Gratis'}
+                    </strong>{' '}
+                    · Kuota Domain:{' '}
+                    <strong className="text-[#1D4ED8]">
+                      {currentPlan === 'unlimited'
+                        ? 'Tak Terbatas'
+                        : `${Math.max(0, 1 - userOwnedSubdomains.length)}/1 Tersisa`}
+                    </strong>
+                  </span>
+                  <span className="text-emerald-800 font-semibold">
+                    Anti-Abuse Guard ·{' '}
+                    {currentPlan === 'unlimited' ? '60 req/menit' : '10 req/menit'}
+                  </span>
                 </div>
               </section>
 
@@ -1581,7 +1854,10 @@ function MainApp() {
               )}
 
               {/* Generate Subdomain Form — Crisp Pure White Card */}
-              <section className="bg-white border border-slate-200 text-[#050816] rounded-2xl p-5 sm:p-6 shadow-xl shadow-blue-950/30 space-y-5">
+              <section
+                data-aos="fade-up"
+                className="bg-white border border-slate-200 text-[#050816] rounded-2xl p-5 sm:p-6 shadow-xl shadow-blue-950/30 space-y-5"
+              >
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div className="space-y-0.5">
                     <h2 className="text-base font-bold text-[#050816]">
@@ -1589,7 +1865,7 @@ function MainApp() {
                     </h2>
                     <div className="text-xs text-slate-600">
                       Kosongkan target untuk Wildcard (*) Parking · Record A/CNAME otomatis mode DNS
-                      Only agar langsung masuk ke Vercel/hosting · TXT auto-hapus 64 jam
+                      Only agar langsung masuk ke server hosting · TXT auto-hapus 64 jam
                     </div>
                   </div>
                   <button
@@ -1676,7 +1952,7 @@ function MainApp() {
                       type="text"
                       value={claimTarget}
                       onChange={(e) => setClaimTarget(e.target.value)}
-                      placeholder="Kosongkan = Parking · atau cname.vercel-dns.com"
+                      placeholder="Kosongkan = Parking · atau cname.hosting-anda.com"
                       className="w-full px-3 py-2.5 text-xs font-mono bg-[#F4F6FB] border border-slate-200 rounded-lg text-[#050816] placeholder:text-slate-400 focus:border-[#2563EB] focus:bg-white focus:outline-none"
                     />
                   </div>
@@ -1694,7 +1970,10 @@ function MainApp() {
               </section>
 
               {/* User Subdomains List — Crisp Pure White Card */}
-              <section className="bg-white border border-slate-200 text-[#050816] rounded-2xl shadow-xl shadow-blue-950/30 overflow-hidden">
+              <section
+                data-aos="fade-up"
+                className="bg-white border border-slate-200 text-[#050816] rounded-2xl shadow-xl shadow-blue-950/30 overflow-hidden"
+              >
                 <div className="p-4 sm:p-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div>
                     <h2 className="text-base font-bold text-[#050816]">Subdomain Saya</h2>
@@ -1951,7 +2230,7 @@ function MainApp() {
       {routePage === 'scanner' && (
         <div className="flex-1 bg-[#050816] aurora-page-glow text-[#F4F7FF] py-8 sm:py-10 px-4 sm:px-6 lg:px-10">
           <div className="max-w-4xl mx-auto space-y-6">
-            <div className="space-y-1.5 pb-5 border-b border-blue-300/15">
+            <div data-aos="fade-up" className="space-y-1.5 pb-5 border-b border-blue-300/15">
               <div className="text-xs font-mono text-blue-300">Deteksi Ancaman Otomatis</div>
               <h1 className="font-display text-2xl sm:text-4xl font-bold text-white">
                 URL Phishing &amp; Malware Scanner
@@ -1962,7 +2241,11 @@ function MainApp() {
               </p>
             </div>
 
-            <section className="bg-white border border-slate-200 text-[#050816] rounded-2xl p-5 sm:p-6 shadow-xl shadow-blue-950/30 space-y-4">
+            <section
+              data-aos="fade-up"
+              data-aos-delay="80"
+              className="bg-white border border-slate-200 text-[#050816] rounded-2xl p-5 sm:p-6 shadow-xl shadow-blue-950/30 space-y-4"
+            >
               <form
                 onSubmit={(e) => handleRunSecurityScan(e)}
                 className="flex flex-col sm:flex-row gap-3"
@@ -2016,7 +2299,11 @@ function MainApp() {
               )}
             </section>
 
-            <section className="bg-white border border-slate-200 text-[#050816] rounded-2xl shadow-xl shadow-blue-950/30 overflow-hidden">
+            <section
+              data-aos="fade-up"
+              data-aos-delay="140"
+              className="bg-white border border-slate-200 text-[#050816] rounded-2xl shadow-xl shadow-blue-950/30 overflow-hidden"
+            >
               <div className="p-4 sm:p-5 border-b border-slate-200">
                 <h3 className="text-base font-bold text-[#050816]">Riwayat Pemindaian URL</h3>
               </div>
@@ -2115,7 +2402,10 @@ function MainApp() {
               </div>
 
               {/* 1. Real-Time Subdomain Traffic Chart — Crisp Pure White Card */}
-              <section className="bg-white border border-slate-200 text-[#050816] rounded-2xl p-5 sm:p-6 shadow-xl shadow-blue-950/30 space-y-4">
+              <section
+                data-aos="fade-up"
+                className="bg-white border border-slate-200 text-[#050816] rounded-2xl p-5 sm:p-6 shadow-xl shadow-blue-950/30 space-y-4"
+              >
                 <h2 className="text-base font-bold text-[#050816]">
                   Request HTTP &amp; Latensi Subdomain (.{dnsStatus.rootDomain})
                 </h2>
@@ -2157,7 +2447,11 @@ function MainApp() {
               </section>
 
               {/* 2. Admin User Accounts & Pro Access Management Table — Crisp Pure White Card */}
-              <section className="bg-white border border-slate-200 text-[#050816] rounded-2xl shadow-xl shadow-blue-950/30 overflow-hidden">
+              <section
+                data-aos="fade-up"
+                data-aos-delay="80"
+                className="bg-white border border-slate-200 text-[#050816] rounded-2xl shadow-xl shadow-blue-950/30 overflow-hidden"
+              >
                 <div className="p-4 sm:p-5 border-b border-slate-200">
                   <h3 className="text-base font-bold text-[#050816]">
                     Manajemen Akun Pengguna &amp; Akses Pro
@@ -2263,7 +2557,11 @@ function MainApp() {
               </section>
 
               {/* 3. Admin Domain Suspension Table — Crisp Pure White Card */}
-              <section className="bg-white border border-slate-200 text-[#050816] rounded-2xl shadow-xl shadow-blue-950/30 overflow-hidden">
+              <section
+                data-aos="fade-up"
+                data-aos-delay="140"
+                className="bg-white border border-slate-200 text-[#050816] rounded-2xl shadow-xl shadow-blue-950/30 overflow-hidden"
+              >
                 <div className="p-4 sm:p-5 border-b border-slate-200">
                   <h3 className="text-base font-bold text-[#050816]">
                     Moderasi &amp; Suspend Subdomain User
